@@ -219,21 +219,26 @@ class Decompiler {
     }
   }
 
+  // LLVM's undef (any value, such as a phi input from a path that never uses it) is written as zero.
   static std::string ParseBoolString(std::string_view input) {
+    if (input == "undef") return "false";
     return std::format("{}", input);
   }
 
   static std::string ParseIntString(std::string_view input) {
+    if (input == "undef") return "0";
     return std::format("{}", input);
   }
 
   static std::string ParseUintString(std::string_view input) {
+    if (input == "undef") return "0u";
     return std::format("{}u", input);
   }
 
   static std::string ParseSuffixedString(std::string_view input, char suffix = 'f') {
     std::string output;
 
+    if (input == "undef") return std::format("0.0{}", suffix);
     if (input == "0x7FF0000000000000") return "+1.#INF";
     if (input == "0xH7C00") return "+1.#INF";  // Special case for bfloat16 infinity
     if (input.starts_with("0xH")) {
@@ -825,6 +830,14 @@ class Decompiler {
       FromStringView(ParseKeyValue(metadata[4])[1], this->signature_index);
       FromStringView(ParseKeyValue(metadata[5])[1], this->signature_range);
 
+      const auto register_name = [&]() {
+        auto name = (space == 0u)
+                        ? std::format("{}{}", prefix, signature_index)
+                        : std::format("{}{}_space{}", prefix, signature_index, space);
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
+        return name;
+      };
+
       if (this->name.empty()) {
         std::string hlsl_bind = (space == 0u)
                                     ? std::format("{}{}", prefix, signature_index)
@@ -833,19 +846,18 @@ class Decompiler {
         for (const auto& description : resource_descriptions) {
           if (description.hlsl_binding == hlsl_bind) {
             if (description.name.empty()) {
-              if (space == 0u) {
-                this->name = std::format("{}{}", prefix, signature_index);
-              } else {
-                this->name = std::format("{}{}_space{}", prefix, signature_index, space);
-              }
-              std::transform(this->name.begin(), this->name.end(), this->name.begin(),
-                             [](unsigned char c) { return std::tolower(c); });
+              this->name = register_name();
             } else {
               this->name = description.name;
             }
             break;
           }
         }
+      }
+      // Names like _12 (shaders translated by spirv-cross) collide with the decompiler's own temporaries (_<id>).
+      static const auto TEMPORARY_NAME = std::regex{R"(_\d+)"};
+      if (std::regex_match(this->name, TEMPORARY_NAME)) {
+        this->name = register_name();
       }
     };
 
@@ -1316,7 +1328,8 @@ class Decompiler {
     std::string ResourceVariableNameAtIndex(const Resource& resource, uint32_t index) {
       auto type_name = resource.pointer.substr(0, resource.pointer.length() - 1);
       auto pair = type_definitions.find(type_name);
-      assert(pair != type_definitions.end());
+      // A buffer whose type the disassembly does not define has no member names; callers then name values by offset.
+      if (pair == type_definitions.end()) return "";
       auto& definition = pair->second;
 
       if (type_name.starts_with("%\"class.StructuredBuffer<")) {
@@ -1332,7 +1345,8 @@ class Decompiler {
     std::string ResourceVariableNameAtIndex(const CBVResource& resource, uint32_t index) {
       auto type_name = resource.pointer.substr(0, resource.pointer.length() - 1);
       auto pair = type_definitions.find(type_name);
-      assert(pair != type_definitions.end());
+      // A buffer whose type the disassembly does not define has no member names; callers then name values by offset.
+      if (pair == type_definitions.end()) return "";
       auto& definition = pair->second;
 
       if (definition.has_offsets || resource.buffer_size == definition.size) {
@@ -2230,7 +2244,7 @@ class Decompiler {
                 ParseInt(alignment),
             };
           }
-        } else if (functionName == "@dx.op.bufferLoad.i32") {
+        } else if (functionName == "@dx.op.bufferLoad.i32" || functionName == "@dx.op.bufferLoad.f32") {
           // call %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32 68, %dx.types.Handle %4, i32 6, i32 undef)  ; BufferLoad(srv,index,wot)
           // call %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32 68, %dx.types.Handle %31, i32 %28, i32 undef)  ; BufferLoad(srv,index,wot)
           auto [opNumber, srv, index, wot] = StringViewSplit<4>(functionParamsString, param_regex, 2);
@@ -2241,23 +2255,24 @@ class Decompiler {
           } else if (resource_class == "1") {
             assignment_type = preprocess_state.uav_resources[range_index].data_type;
           } else {
-            throw std::runtime_error("Unknown @dx.op.bufferLoad.i32 resource");
+            throw std::runtime_error(std::format("Unknown {} resource", functionName));
           }
-          assignment_value = std::format("{}.Load{}", res_name, ParseWrapped(ParseInt(index)));
-
-        } else if (functionName == "@dx.op.bufferLoad.f32") {
-          // call %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32 68, %dx.types.Handle %31, i32 %28, i32 undef)  ; BufferLoad(srv,index,wot)
-          auto [opNumber, srv, index, wot] = StringViewSplit<4>(functionParamsString, param_regex, 2);
-          auto ref = std::string{srv.substr(1)};
-          auto [res_name, range_index, resource_class] = preprocess_state.resource_binding_variables.at(ref);
-          if (resource_class == "0") {
-            assignment_type = preprocess_state.srv_resources[range_index].data_type;
-          } else if (resource_class == "1") {
-            assignment_type = preprocess_state.uav_resources[range_index].data_type;
+          // On a structured buffer (SM 6.0/6.1) wot is the byte offset into the element: resolved per member at extractvalue,
+          // as for rawBufferLoad. A dynamic offset keeps the typed-buffer form.
+          const bool is_constant_offset = !wot.empty() && std::ranges::all_of(wot, [](char c) {
+            return std::isdigit(static_cast<unsigned char>(c)) != 0;
+          });
+          if (is_constant_offset && resource_class == "0"
+              && preprocess_state.srv_resources[range_index].shape == Resource::ResourceKind::StructuredBuffer) {
+            preprocess_state.srv_binding_load_variables[variable] = {
+                &preprocess_state.srv_resources[range_index], ParseInt(index), std::string(wot), "4"};
+          } else if (is_constant_offset && resource_class == "1"
+                     && preprocess_state.uav_resources[range_index].shape == Resource::ResourceKind::StructuredBuffer) {
+            preprocess_state.uav_binding_load_variables[variable] = {
+                &preprocess_state.uav_resources[range_index], ParseInt(index), std::string(wot), "4"};
           } else {
-            throw std::runtime_error("Unknown @dx.op.bufferLoad.f32 resource");
+            assignment_value = std::format("{}.Load{}", res_name, ParseWrapped(ParseInt(index)));
           }
-          assignment_value = std::format("{}.Load{}", res_name, ParseWrapped(ParseInt(index)));
         } else if (functionName == "@dx.op.threadId.i32") {
           // call i32 @dx.op.threadId.i32(i32 93, i32 0)  ; ThreadId(component)
           auto [opNumber, component] = StringViewSplit<2>(functionParamsString, param_regex, 2);
@@ -4389,17 +4404,21 @@ class Decompiler {
 
     for (const auto& srv_resource : preprocess_state.srv_resources) {
       auto pair = preprocess_state.type_definitions.find(srv_resource.data_type);
+      if (pair == preprocess_state.type_definitions.end()) {
+        // A structured buffer's data_type is its bare element name; its type is keyed by the resource pointer's type.
+        pair = preprocess_state.type_definitions.find(srv_resource.pointer.substr(0, srv_resource.pointer.length() - 1));
+      }
       if (pair != preprocess_state.type_definitions.end()) {
-        auto& resource_type_definition = pair->second;
+        const auto* resource_type_definition = &pair->second;
 
-        if (resource_type_definition.name.starts_with("%\"class.StructuredBuffer<")) {
-          auto struct_pair = preprocess_state.type_definitions.find(resource_type_definition.variables[0].type);
+        if (resource_type_definition->name.starts_with("%\"class.StructuredBuffer<")) {
+          auto struct_pair = preprocess_state.type_definitions.find(resource_type_definition->variables[0].type);
           if (struct_pair != preprocess_state.type_definitions.end()) {
-            resource_type_definition = struct_pair->second;
+            resource_type_definition = &struct_pair->second;
           }
         }
         if (srv_resource.shape == SRVResource::ResourceKind::StructuredBuffer) {
-          declare_definition(resource_type_definition.name, "");
+          declare_definition(resource_type_definition->name, "");
         }
       }
 
@@ -4605,6 +4624,39 @@ class Decompiler {
     auto convergences = current_code_function->ListConvergences();
     auto recursions = current_code_function->ListRecursions();
 
+    // Whether every path from `from` passes through `target` before the function returns. A block every branch can reach
+    // is not enough to converge on: with short-circuit conditions (a || b) one path can skip it and the code after it would
+    // be emitted twice. No return is emitted, so a branch that returns early converges only at the shared exit, and the
+    // code after it is emitted in both arms. A path back to the innermost loop's header ends there (emitted as continue).
+    const auto is_on_every_path = [&](int target, int from) {
+      std::set<int> visited;
+      std::vector<int> pending = {from};
+      while (!pending.empty()) {
+        const int block_number = pending.back();
+        pending.pop_back();
+        if (block_number == target || !visited.insert(block_number).second) continue;
+        if (!current_loops.empty() && block_number == current_loops.back()) continue;
+        const auto found_block = current_code_function->code_blocks.find(block_number);
+        if (found_block == current_code_function->code_blocks.end()) return false;
+        const auto& [found_number, code_block] = *found_block;
+        const auto pending_size = pending.size();
+        if (code_block.code_branch.branch_condition_true > 0) {
+          pending.push_back(code_block.code_branch.branch_condition_true);
+        }
+        if (code_block.code_branch.branch_condition_false > 0) {
+          pending.push_back(code_block.code_branch.branch_condition_false);
+        }
+        if (!code_block.code_switch.switch_condition.empty()) {
+          pending.push_back(code_block.code_switch.case_default);
+          for (const auto& [case_value, case_function] : code_block.code_switch.case_values) {
+            pending.push_back(case_function);
+          }
+        }
+        if (pending.size() == pending_size) return false;
+      }
+      return true;
+    };
+
 #if DECOMPILER_DXC_DEBUG >= 2
     for (const auto& [a, b] : convergences) {
       std::cout << "Convergences " << a << " = ";
@@ -4631,7 +4683,10 @@ class Decompiler {
     }
 #endif
 
-    std::function<void(int line_number)> append_code_block = [&](int line_number) {
+    // Each nested block is a recursion level: control flow the emitter cannot structure must fail as an error, not
+    // overflow the stack of the thread that decompiles (a game's, for the Devkit).
+    std::function<void(int line_number, int depth)> append_code_block = [&](int line_number, int depth) {
+      if (depth >= 256) throw std::runtime_error("Control flow nested too deeply");
       std::set<int> recursion_pops;
       if (!pending_recursions.empty()) {
         recursion_pops = pending_recursions.rbegin()[0];
@@ -4754,7 +4809,7 @@ class Decompiler {
             throw std::runtime_error("Unexpected goto");
           }
         } else {
-          append_code_block(branch_number);
+          append_code_block(branch_number, depth + 1);
         }
       };
 
@@ -4765,7 +4820,8 @@ class Decompiler {
           bool missing = false;
           bool has_match = false;
           for (const auto branch : code_block.code_switch.branches) {
-            if (convergence_line_number == branch || callers.contains(branch)) {
+            if ((convergence_line_number == branch || callers.contains(branch))
+                && is_on_every_path(convergence_line_number, branch)) {
               has_match = true;
             } else {
               missing = true;
@@ -4889,7 +4945,9 @@ class Decompiler {
       for (auto& [convergence_line_number, callers] : convergences) {
         if (
             (convergence_line_number == code_block.code_branch.branch_condition_true || callers.contains(code_block.code_branch.branch_condition_true))
-            && (convergence_line_number == code_block.code_branch.branch_condition_false || callers.contains(code_block.code_branch.branch_condition_false))) {
+            && (convergence_line_number == code_block.code_branch.branch_condition_false || callers.contains(code_block.code_branch.branch_condition_false))
+            && is_on_every_path(convergence_line_number, code_block.code_branch.branch_condition_true)
+            && is_on_every_path(convergence_line_number, code_block.code_branch.branch_condition_false)) {
           if (convergence_line_number == next_convergence) break;
           pair_convergence = convergence_line_number;
           if (!pending_convergences.empty()) {
@@ -5044,7 +5102,7 @@ class Decompiler {
     }
 
     indent_spacing();
-    append_code_block(0);
+    append_code_block(0, 0);
     unindent_spacing();
 
     if (output_signature_count == 0) {

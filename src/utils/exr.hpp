@@ -414,7 +414,16 @@ class InputStream {
   std::istream& stream;
 };
 
-[[nodiscard]] inline Rgba32fImage ReadRgba32f(std::istream& stream) {
+namespace internal {
+
+template <typename OutputPixel, typename DecodeHalfFn>
+inline void ReadUncompressedRgba16fExr(
+    std::istream& stream,
+    std::uint32_t* out_width,
+    std::uint32_t* out_height,
+    std::vector<OutputPixel>* out_pixels,
+    DecodeHalfFn&& decode_half,
+    Rgba32fImage* out_metadata = nullptr) {
   InputStream input(stream);
 
   std::uint32_t magic = 0u;
@@ -441,9 +450,9 @@ class InputStream {
   bool has_pixel_aspect_ratio = false;
   bool has_screen_window_center = false;
   bool has_screen_window_width = false;
-  std::vector<std::string> channel_names_storage;
+  std::array<std::uint8_t, 4> channel_targets = {0u, 0u, 0u, 0u};
 
-  Rgba32fImage image{};
+  Rgba32fImage metadata = {};
   while (true) {
     const auto attribute_name = input.ReadStringZ();
     if (attribute_name.empty()) {
@@ -463,7 +472,7 @@ class InputStream {
       }
 
       const auto payload_start = input.Tell();
-      channel_names_storage.clear();
+      std::vector<std::string> channel_names_storage;
       while (true) {
         const auto channel_name = input.ReadStringZ();
         if (channel_name.empty()) {
@@ -497,12 +506,30 @@ class InputStream {
       if (payload_size != attribute_size) {
         throw std::runtime_error("Unexpected EXR channel list size.");
       }
-      if (channel_names_storage.size() != RGBA_CHANNEL_ENTRIES.size()
-          || channel_names_storage[0] != "A"
-          || channel_names_storage[1] != "B"
-          || channel_names_storage[2] != "G"
-          || channel_names_storage[3] != "R") {
+      if (channel_names_storage.size() != RGBA_CHANNEL_ENTRIES.size()) {
         throw std::runtime_error("Unsupported EXR channel layout.");
+      }
+      std::uint32_t seen_mask = 0u;
+      for (std::size_t index = 0u; index < 4u; ++index) {
+        const auto& name = channel_names_storage[index];
+        std::uint8_t target = 0u;
+        if (name == "R") {
+          target = 0u;
+        } else if (name == "G") {
+          target = 1u;
+        } else if (name == "B") {
+          target = 2u;
+        } else if (name == "A") {
+          target = 3u;
+        } else {
+          throw std::runtime_error("Unsupported EXR channel layout.");
+        }
+        const std::uint32_t bit = 1u << target;
+        if ((seen_mask & bit) != 0u) {
+          throw std::runtime_error("Unsupported EXR channel layout.");
+        }
+        seen_mask |= bit;
+        channel_targets[index] = target;
       }
 
       has_channels = true;
@@ -526,7 +553,7 @@ class InputStream {
       if (attribute_type != "box2i" || attribute_size != SerializedSize(Box2i{})) {
         throw std::runtime_error("Unexpected EXR dataWindow attribute.");
       }
-      input >> image.data_window;
+      input >> metadata.data_window;
       has_data_window = true;
       continue;
     }
@@ -535,7 +562,7 @@ class InputStream {
       if (attribute_type != "box2i" || attribute_size != SerializedSize(Box2i{})) {
         throw std::runtime_error("Unexpected EXR displayWindow attribute.");
       }
-      input >> image.display_window;
+      input >> metadata.display_window;
       has_display_window = true;
       continue;
     }
@@ -557,7 +584,7 @@ class InputStream {
       if (attribute_type != "float" || attribute_size != SerializedSize(float{})) {
         throw std::runtime_error("Unexpected EXR pixelAspectRatio attribute.");
       }
-      input >> image.pixel_aspect_ratio;
+      input >> metadata.pixel_aspect_ratio;
       has_pixel_aspect_ratio = true;
       continue;
     }
@@ -566,7 +593,7 @@ class InputStream {
       if (attribute_type != "v2f" || attribute_size != SerializedSize(V2f{})) {
         throw std::runtime_error("Unexpected EXR screenWindowCenter attribute.");
       }
-      input >> image.screen_window_center;
+      input >> metadata.screen_window_center;
       has_screen_window_center = true;
       continue;
     }
@@ -575,7 +602,7 @@ class InputStream {
       if (attribute_type != "float" || attribute_size != SerializedSize(float{})) {
         throw std::runtime_error("Unexpected EXR screenWindowWidth attribute.");
       }
-      input >> image.screen_window_width;
+      input >> metadata.screen_window_width;
       has_screen_window_width = true;
       continue;
     }
@@ -588,12 +615,12 @@ class InputStream {
     throw std::runtime_error("Missing required EXR header attributes.");
   }
 
-  if (image.data_window.min_x != 0 || image.data_window.min_y != 0) {
+  if (metadata.data_window.min_x != 0 || metadata.data_window.min_y != 0) {
     throw std::runtime_error("Unsupported EXR dataWindow origin.");
   }
 
-  const auto width_i64 = static_cast<std::int64_t>(image.data_window.max_x) - static_cast<std::int64_t>(image.data_window.min_x) + 1;
-  const auto height_i64 = static_cast<std::int64_t>(image.data_window.max_y) - static_cast<std::int64_t>(image.data_window.min_y) + 1;
+  const auto width_i64 = static_cast<std::int64_t>(metadata.data_window.max_x) - static_cast<std::int64_t>(metadata.data_window.min_x) + 1;
+  const auto height_i64 = static_cast<std::int64_t>(metadata.data_window.max_y) - static_cast<std::int64_t>(metadata.data_window.min_y) + 1;
   if (width_i64 <= 0 || height_i64 <= 0) {
     throw std::runtime_error("Invalid EXR dimensions.");
   }
@@ -602,17 +629,26 @@ class InputStream {
     throw std::runtime_error("EXR dimensions are too large.");
   }
 
-  image.width = static_cast<std::uint32_t>(width_i64);
-  image.height = static_cast<std::uint32_t>(height_i64);
+  const auto width = static_cast<std::uint32_t>(width_i64);
+  const auto height = static_cast<std::uint32_t>(height_i64);
+  const auto pixel_count = static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height);
+  if (pixel_count > (std::numeric_limits<std::size_t>::max)() / 4u) {
+    throw std::runtime_error("EXR dimensions exceed addressable buffer size.");
+  }
+  const auto expected_scanline_bytes = static_cast<std::uint64_t>(width) * 4u * sizeof(std::uint16_t);
+  if (expected_scanline_bytes > static_cast<std::uint64_t>((std::numeric_limits<std::int32_t>::max)())) {
+    throw std::runtime_error("EXR scanline exceeds maximum packed size.");
+  }
 
-  std::vector<std::uint64_t> offsets(image.height);
+  std::vector<std::uint64_t> offsets(height);
   for (auto& offset : offsets) {
     input >> offset;
   }
 
-  image.rgba_pixels.resize(static_cast<std::size_t>(image.width) * static_cast<std::size_t>(image.height) * 4u);
-  std::vector<std::uint16_t> channel_buffer(static_cast<std::size_t>(image.width));
-  for (std::uint32_t y = 0; y < image.height; ++y) {
+  out_pixels->resize(static_cast<std::size_t>(pixel_count) * 4u);
+  std::vector<std::uint16_t> channel_buffer(static_cast<std::size_t>(width));
+  const auto expected_size = static_cast<std::int32_t>(expected_scanline_bytes);
+  for (std::uint32_t y = 0; y < height; ++y) {
     input.Seek(static_cast<std::streampos>(offsets[y]));
 
     std::int32_t stored_y = 0;
@@ -621,36 +657,45 @@ class InputStream {
     if (stored_y != static_cast<std::int32_t>(y)) {
       throw std::runtime_error("Unexpected EXR scanline index.");
     }
-
-    const auto expected_size = static_cast<std::int32_t>(image.width * 4u * sizeof(std::uint16_t));
     if (packed_size != expected_size) {
       throw std::runtime_error("Unexpected EXR scanline size.");
     }
 
-    const auto row_start = static_cast<std::size_t>(y) * static_cast<std::size_t>(image.width) * 4u;
+    const auto row_start = static_cast<std::size_t>(y) * static_cast<std::size_t>(width) * 4u;
     for (std::uint32_t channel_index = 0; channel_index < 4u; ++channel_index) {
       input.ReadExact(std::as_writable_bytes(std::span(channel_buffer)));
-      for (std::uint32_t x = 0; x < image.width; ++x) {
+      const auto target_channel = static_cast<std::size_t>(channel_targets[channel_index]);
+      for (std::uint32_t x = 0; x < width; ++x) {
         const auto pixel_index = row_start + (static_cast<std::size_t>(x) * 4u);
-        const auto value = renodx::utils::float16::Decode(channel_buffer[x]);
-        switch (channel_index) {
-          case 0u:
-            image.rgba_pixels[pixel_index + 3u] = value;
-            break;
-          case 1u:
-            image.rgba_pixels[pixel_index + 2u] = value;
-            break;
-          case 2u:
-            image.rgba_pixels[pixel_index + 1u] = value;
-            break;
-          case 3u:
-            image.rgba_pixels[pixel_index + 0u] = value;
-            break;
-        }
+        (*out_pixels)[pixel_index + target_channel] = decode_half(channel_buffer[x]);
       }
     }
   }
 
+  *out_width = width;
+  *out_height = height;
+  if (out_metadata != nullptr) {
+    out_metadata->width = width;
+    out_metadata->height = height;
+    out_metadata->data_window = metadata.data_window;
+    out_metadata->display_window = metadata.display_window;
+    out_metadata->pixel_aspect_ratio = metadata.pixel_aspect_ratio;
+    out_metadata->screen_window_center = metadata.screen_window_center;
+    out_metadata->screen_window_width = metadata.screen_window_width;
+  }
+}
+
+}  // namespace internal
+
+[[nodiscard]] inline Rgba32fImage ReadRgba32f(std::istream& stream) {
+  Rgba32fImage image{};
+  internal::ReadUncompressedRgba16fExr(
+      stream,
+      &image.width,
+      &image.height,
+      &image.rgba_pixels,
+      [](std::uint16_t value) { return renodx::utils::float16::Decode(value); },
+      &image);
   return image;
 }
 
@@ -665,6 +710,38 @@ class InputStream {
     throw std::runtime_error("Failed while reading EXR input file.");
   }
   return image;
+}
+
+inline void ReadRgba16f(
+    std::istream& stream,
+    std::uint32_t* out_width,
+    std::uint32_t* out_height,
+    std::vector<std::uint16_t>* out_rgba16f) {
+  if (out_width == nullptr || out_height == nullptr || out_rgba16f == nullptr) {
+    throw std::invalid_argument("EXR output pointers must not be null.");
+  }
+  internal::ReadUncompressedRgba16fExr(
+      stream,
+      out_width,
+      out_height,
+      out_rgba16f,
+      [](std::uint16_t value) { return value; });
+}
+
+inline void ReadRgba16f(
+    const std::filesystem::path& path,
+    std::uint32_t* out_width,
+    std::uint32_t* out_height,
+    std::vector<std::uint16_t>* out_rgba16f) {
+  std::ifstream file(path, std::ios::binary);
+  if (!file.is_open()) {
+    throw std::runtime_error("Failed to open EXR input file.");
+  }
+
+  ReadRgba16f(file, out_width, out_height, out_rgba16f);
+  if (!file.good() && !file.eof()) {
+    throw std::runtime_error("Failed while reading EXR input file.");
+  }
 }
 
 template <typename T>

@@ -3,9 +3,14 @@
 #define ImTextureID ImU64
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <exception>
 #include <functional>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -17,6 +22,7 @@
 #include <include/reshade.hpp>
 
 #include "./bitwise.hpp"
+#include "./cross_addon.hpp"
 #include "./icons.hpp"
 #include "./mutex.hpp"
 #include "./settings/segmentedbuttons.hpp"
@@ -861,6 +867,468 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
 
 static bool attached = false;
 
+namespace internal {
+
+struct SettingDescriptorC {
+  const char* key = nullptr;
+  const char* label = nullptr;
+  const char* section = nullptr;
+  const char* group = nullptr;
+  const char* tooltip = nullptr;
+  const char* format = nullptr;
+  const char* value_as_string = nullptr;
+  const char* default_text = nullptr;
+  const char* const* labels = nullptr;
+  size_t labels_count = 0u;
+  int value_type = 0;
+  float value = 0.f;
+  float default_value = 0.f;
+  float min = 0.f;
+  float max = 0.f;
+  bool can_reset = false;
+  bool is_global = false;
+  bool is_enabled = true;
+  bool is_visible = true;
+};
+
+struct ModPresetInfoC {
+  int preset_index = 0;
+  bool use_presets = true;
+  const char* const* preset_names = nullptr;
+  size_t preset_names_count = 0u;
+  const char* global_name = nullptr;
+  const char* overlay_title = nullptr;
+};
+
+using VisitModInfoCallback = void (*)(const ModPresetInfoC* info, void* user_data);
+using VisitSettingCallback = void (*)(const SettingDescriptorC* setting, void* user_data);
+using ListSettingsFn = bool (*)(
+    void* ctx,
+    VisitModInfoCallback visit_mod_info,
+    VisitSettingCallback visit_setting,
+    void* user_data);
+using SetNumericFn = bool (*)(
+    void* ctx,
+    const char* key,
+    float value,
+    bool save_ini,
+    char* err,
+    size_t err_size);
+using SetTextFn = bool (*)(
+    void* ctx,
+    const char* key,
+    const char* value,
+    bool save_ini,
+    char* err,
+    size_t err_size);
+using TriggerButtonFn = bool (*)(
+    void* ctx,
+    const char* key,
+    char* err,
+    size_t err_size);
+using SetPresetFn = bool (*)(
+    void* ctx,
+    int preset_index,
+    char* err,
+    size_t err_size);
+using ResetSettingsFn = bool (*)(
+    void* ctx,
+    bool reset_global,
+    bool save_ini,
+    char* err,
+    size_t err_size);
+
+struct RegisteredMod {
+  uint64_t token = 0u;
+  cross_addon::string name;
+  cross_addon::string overlay_title;
+  void* ctx = nullptr;
+  ListSettingsFn list_settings = nullptr;
+  SetNumericFn set_numeric = nullptr;
+  SetTextFn set_text = nullptr;
+  TriggerButtonFn trigger_button = nullptr;
+  SetPresetFn set_preset = nullptr;
+  ResetSettingsFn reset_settings = nullptr;
+};
+
+struct __declspec(uuid("a6c1b9e4-7d32-4f8a-9c51-3e2d8b4a1f60")) SharedRegistry {
+  std::shared_mutex mutex;
+  cross_addon::vector<RegisteredMod> mods;
+};
+
+static cross_addon::Shared<SharedRegistry> shared_registry;
+
+static void WriteBridgeError(char* err, size_t err_size, std::string_view message) {
+  if (err == nullptr || err_size == 0u) return;
+  const size_t copy_len = std::min(message.size(), err_size - 1u);
+  std::memcpy(err, message.data(), copy_len);
+  err[copy_len] = '\0';
+}
+
+static void SaveBridgeConfig(bool save_preset, bool save_global) {
+  if (save_preset) {
+    if (const auto preset_section = GetCurrentPresetName(); !preset_section.empty()) {
+      SaveSettings(preset_section);
+    }
+  }
+  if (save_global) {
+    SaveGlobalSettings();
+  }
+}
+
+static bool BridgeListSettings(
+    void* /*ctx*/,
+    VisitModInfoCallback visit_mod_info,
+    VisitSettingCallback visit_setting,
+    void* user_data) {
+  try {
+    if (settings == nullptr) return false;
+    const std::shared_lock lock(renodx::utils::mutex::global_mutex);
+    if (visit_mod_info != nullptr) {
+      std::vector<const char*> preset_name_ptrs;
+      preset_name_ptrs.reserve(preset_strings.size());
+      for (const auto& preset_name : preset_strings) {
+        preset_name_ptrs.push_back(preset_name.c_str());
+      }
+      const ModPresetInfoC info = {
+          .preset_index = preset_index,
+          .use_presets = use_presets,
+          .preset_names = preset_name_ptrs.data(),
+          .preset_names_count = preset_name_ptrs.size(),
+          .global_name = global_name.c_str(),
+          .overlay_title = overlay_title.c_str(),
+      };
+      visit_mod_info(&info, user_data);
+    }
+    if (visit_setting != nullptr) {
+      for (const auto* setting : *settings) {
+        if (setting == nullptr) continue;
+        std::vector<const char*> label_ptrs;
+        label_ptrs.reserve(setting->labels.size());
+        for (const auto& label : setting->labels) {
+          label_ptrs.push_back(label.c_str());
+        }
+        const std::string text_value = (setting->value_type == SettingValueType::INPUT_TEXT)
+                                           ? setting->GetTextValue()
+                                           : std::string();
+        const bool enabled = (setting->is_enabled != nullptr) ? setting->is_enabled() : true;
+        const bool visible = (setting->is_visible != nullptr) ? setting->is_visible() : true;
+        const SettingDescriptorC desc = {
+            .key = setting->key.c_str(),
+            .label = setting->label.c_str(),
+            .section = setting->section.c_str(),
+            .group = setting->group.c_str(),
+            .tooltip = setting->tooltip.c_str(),
+            .format = setting->format.c_str(),
+            .value_as_string = text_value.c_str(),
+            .default_text = setting->default_text.c_str(),
+            .labels = label_ptrs.data(),
+            .labels_count = label_ptrs.size(),
+            .value_type = static_cast<int>(setting->value_type),
+            .value = setting->GetValue(),
+            .default_value = setting->default_value,
+            .min = setting->min,
+            .max = setting->GetMax(),
+            .can_reset = setting->can_reset,
+            .is_global = setting->is_global,
+            .is_enabled = enabled,
+            .is_visible = visible,
+        };
+        visit_setting(&desc, user_data);
+      }
+    }
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  } catch (...) {
+    return false;
+  }
+}
+
+static bool BridgeSetNumeric(
+    void* /*ctx*/,
+    const char* key,
+    float value,
+    bool save_ini,
+    char* err,
+    size_t err_size) {
+  try {
+    if (settings == nullptr) {
+      WriteBridgeError(err, err_size, "Settings are not initialized.");
+      return false;
+    }
+    if (key == nullptr || key[0] == '\0') {
+      WriteBridgeError(err, err_size, "Setting key is required.");
+      return false;
+    }
+    if (!std::isfinite(value)) {
+      WriteBridgeError(err, err_size, "Numeric value must be finite.");
+      return false;
+    }
+    auto* setting = FindSetting(key);
+    if (setting == nullptr) {
+      WriteBridgeError(err, err_size, "Setting key was not found.");
+      return false;
+    }
+    if (!setting->HasNumericValue()) {
+      WriteBridgeError(err, err_size, "Setting does not hold a numeric value.");
+      return false;
+    }
+
+    float target_value = value;
+    const float max_value = setting->GetMax();
+    if (setting->value_type == SettingValueType::BOOLEAN) {
+      target_value = (target_value == 0.f) ? 0.f : 1.f;
+    } else {
+      if (setting->min <= max_value) {
+        target_value = std::clamp(target_value, setting->min, max_value);
+      }
+      if (setting->value_type == SettingValueType::INTEGER) {
+        target_value = std::clamp(target_value, -2147483648.0f, 2147483520.0f);
+        target_value = static_cast<float>(static_cast<int>(std::lround(target_value)));
+      }
+    }
+
+    {
+      const std::unique_lock lock(renodx::utils::mutex::global_mutex);
+      const float previous_value = setting->GetValue();
+      setting->Set(target_value)->Write();
+      if (setting->on_change_value != nullptr) {
+        setting->on_change_value(previous_value, setting->GetValue());
+      }
+    }
+    if (setting->on_change != nullptr) {
+      setting->on_change();
+    }
+    if (save_ini) {
+      SaveBridgeConfig(!setting->is_global, setting->is_global);
+    }
+    return true;
+  } catch (const std::exception& e) {
+    WriteBridgeError(err, err_size, e.what());
+    return false;
+  } catch (...) {
+    WriteBridgeError(err, err_size, "Unknown exception in mod settings callback.");
+    return false;
+  }
+}
+
+static bool BridgeSetText(
+    void* /*ctx*/,
+    const char* key,
+    const char* value,
+    bool save_ini,
+    char* err,
+    size_t err_size) {
+  try {
+    if (settings == nullptr) {
+      WriteBridgeError(err, err_size, "Settings are not initialized.");
+      return false;
+    }
+    if (key == nullptr || key[0] == '\0') {
+      WriteBridgeError(err, err_size, "Setting key is required.");
+      return false;
+    }
+    if (value == nullptr) {
+      WriteBridgeError(err, err_size, "Text value is required.");
+      return false;
+    }
+    auto* setting = FindSetting(key);
+    if (setting == nullptr) {
+      WriteBridgeError(err, err_size, "Setting key was not found.");
+      return false;
+    }
+    if (setting->value_type != SettingValueType::INPUT_TEXT) {
+      WriteBridgeError(err, err_size, "Setting does not hold text.");
+      return false;
+    }
+
+    {
+      const std::unique_lock lock(renodx::utils::mutex::global_mutex);
+      const std::string previous_text = setting->GetTextValue();
+      setting->Set(std::string(value))->Write();
+      if (setting->on_change_text != nullptr) {
+        setting->on_change_text(previous_text, setting->GetTextValue());
+      }
+    }
+    if (setting->on_change != nullptr) {
+      setting->on_change();
+    }
+    if (save_ini) {
+      SaveBridgeConfig(!setting->is_global, setting->is_global);
+    }
+    return true;
+  } catch (const std::exception& e) {
+    WriteBridgeError(err, err_size, e.what());
+    return false;
+  } catch (...) {
+    WriteBridgeError(err, err_size, "Unknown exception in mod settings callback.");
+    return false;
+  }
+}
+
+static bool BridgeTriggerButton(
+    void* /*ctx*/,
+    const char* key,
+    char* err,
+    size_t err_size) {
+  try {
+    if (settings == nullptr) {
+      WriteBridgeError(err, err_size, "Settings are not initialized.");
+      return false;
+    }
+    if (key == nullptr || key[0] == '\0') {
+      WriteBridgeError(err, err_size, "Setting key is required.");
+      return false;
+    }
+    auto* setting = FindSetting(key);
+    if (setting == nullptr) {
+      WriteBridgeError(err, err_size, "Setting key was not found.");
+      return false;
+    }
+    if (setting->value_type != SettingValueType::BUTTON) {
+      WriteBridgeError(err, err_size, "Setting is not a button.");
+      return false;
+    }
+
+    bool changed = false;
+    if (setting->on_click != nullptr) {
+      changed = setting->on_click();
+    }
+    if (changed) {
+      if (setting->on_change != nullptr) {
+        setting->on_change();
+      }
+      const std::unique_lock lock(renodx::utils::mutex::global_mutex);
+      setting->Write();
+    }
+    return true;
+  } catch (const std::exception& e) {
+    WriteBridgeError(err, err_size, e.what());
+    return false;
+  } catch (...) {
+    WriteBridgeError(err, err_size, "Unknown exception in mod settings callback.");
+    return false;
+  }
+}
+
+static bool BridgeSetPreset(
+    void* /*ctx*/,
+    int new_preset_index,
+    char* err,
+    size_t err_size) {
+  try {
+    if (settings == nullptr) {
+      WriteBridgeError(err, err_size, "Settings are not initialized.");
+      return false;
+    }
+    if (!use_presets) {
+      WriteBridgeError(err, err_size, "Presets are disabled for this mod.");
+      return false;
+    }
+    if (new_preset_index < 0 || static_cast<size_t>(new_preset_index) >= preset_strings.size()) {
+      WriteBridgeError(err, err_size, "Preset index is out of range.");
+      return false;
+    }
+
+    preset_index = new_preset_index;
+    switch (preset_index) {
+      case 0:
+        for (auto& callback : on_preset_off_callbacks) {
+          if (callback != nullptr) {
+            callback();
+          }
+        }
+        break;
+      case 1:
+        LoadSettings(global_name + "-preset1");
+        break;
+      case 2:
+        LoadSettings(global_name + "-preset2");
+        break;
+      case 3:
+        LoadSettings(global_name + "-preset3");
+        break;
+      default:
+        break;
+    }
+    for (auto& callback : on_preset_changed_callbacks) {
+      if (callback != nullptr) {
+        callback();
+      }
+    }
+    return true;
+  } catch (const std::exception& e) {
+    WriteBridgeError(err, err_size, e.what());
+    return false;
+  } catch (...) {
+    WriteBridgeError(err, err_size, "Unknown exception in mod settings callback.");
+    return false;
+  }
+}
+
+static bool BridgeResetSettings(
+    void* /*ctx*/,
+    bool reset_global,
+    bool save_ini,
+    char* err,
+    size_t err_size) {
+  try {
+    if (settings == nullptr) {
+      WriteBridgeError(err, err_size, "Settings are not initialized.");
+      return false;
+    }
+
+    std::vector<Setting*> changed_settings;
+    {
+      const std::unique_lock lock(renodx::utils::mutex::global_mutex);
+      for (auto* setting : *settings) {
+        if (setting == nullptr || setting->key.empty()) continue;
+        if (setting->is_global && !reset_global) continue;
+        if (!setting->can_reset || !setting->SupportsReset()) continue;
+        if (setting->value_type == SettingValueType::INPUT_TEXT) {
+          const std::string previous_text = setting->GetTextValue();
+          setting->Set(setting->default_text)->Write();
+          const std::string current_text = setting->GetTextValue();
+          if (current_text != previous_text) {
+            if (setting->on_change_text != nullptr) {
+              setting->on_change_text(previous_text, current_text);
+            }
+            changed_settings.push_back(setting);
+          }
+        } else {
+          const float previous_value = setting->GetValue();
+          setting->Set(setting->default_value)->Write();
+          const float current_value = setting->GetValue();
+          if (current_value != previous_value) {
+            if (setting->on_change_value != nullptr) {
+              setting->on_change_value(previous_value, current_value);
+            }
+            changed_settings.push_back(setting);
+          }
+        }
+      }
+    }
+    for (auto* setting : changed_settings) {
+      if (setting->on_change != nullptr) {
+        setting->on_change();
+      }
+    }
+    if (save_ini) {
+      SaveBridgeConfig(true, reset_global);
+    }
+    return true;
+  } catch (const std::exception& e) {
+    WriteBridgeError(err, err_size, e.what());
+    return false;
+  } catch (...) {
+    WriteBridgeError(err, err_size, "Unknown exception in mod settings callback.");
+    return false;
+  }
+}
+
+}  // namespace internal
+
 static void Use(
     DWORD fdw_reason,
     Settings* new_settings,
@@ -882,11 +1350,39 @@ static void Use(
       LoadSettings(global_name + "-preset1");
       reshade::register_overlay(overlay_title.c_str(), OnRegisterOverlay);
 
+      internal::shared_registry.RegisterModule([](internal::SharedRegistry& registry) {
+        const uint64_t token = reinterpret_cast<uint64_t>(&attached);
+        const std::unique_lock lock(registry.mutex);
+        std::erase_if(registry.mods, [token](const internal::RegisteredMod& mod) {
+          return mod.token == token;
+        });
+        registry.mods.push_back(internal::RegisteredMod{
+            .token = token,
+            .name = cross_addon::string(NAME != nullptr ? NAME : ""),
+            .overlay_title = cross_addon::string(overlay_title),
+            .ctx = nullptr,
+            .list_settings = internal::BridgeListSettings,
+            .set_numeric = internal::BridgeSetNumeric,
+            .set_text = internal::BridgeSetText,
+            .trigger_button = internal::BridgeTriggerButton,
+            .set_preset = internal::BridgeSetPreset,
+            .reset_settings = internal::BridgeResetSettings,
+        });
+      });
+
       break;
     case DLL_PROCESS_DETACH:
       if (!attached) return;
       attached = false;
       reshade::unregister_overlay(overlay_title.c_str(), OnRegisterOverlay);
+      if (internal::shared_registry.data != nullptr) {
+        const uint64_t token = reinterpret_cast<uint64_t>(&attached);
+        const std::unique_lock lock(internal::shared_registry.data->mutex);
+        std::erase_if(internal::shared_registry.data->mods, [token](const internal::RegisteredMod& mod) {
+          return mod.token == token;
+        });
+      }
+      internal::shared_registry.UnregisterModule();
       on_preset_off_callbacks.clear();
       on_preset_changed_callbacks.clear();
       settings = nullptr;

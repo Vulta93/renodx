@@ -110,6 +110,17 @@ static cross_addon::Shared<SharedData> shared;
 }  // namespace internal
 
 template <typename F>
+static void ForEachCompileTimeReplacement(reshade::api::device* device, F&& callback) {
+  if (internal::shared.data == nullptr) return;
+  internal::shared.data->compile_time_replacements.for_each([&](const auto& entry) {
+    const auto& [key, bytecode] = entry;
+    if (key.first == device) {
+      std::invoke(callback, key.second, bytecode);
+    }
+  });
+}
+
+template <typename F>
 static void ForEachRuntimeReplacement(reshade::api::device* device, F&& callback) {
   if (internal::shared.data == nullptr) return;
   internal::shared.data->runtime_replacements.for_each([&](const auto& entry) {
@@ -588,6 +599,38 @@ static std::unordered_map<reshade::api::device_api, data::ParallelFlatHashMap<ui
     device_based_compile_time_replacements;
 static std::unordered_map<reshade::api::device_api, data::ParallelFlatHashMap<uint32_t, std::span<const uint8_t>, std::shared_mutex>>
     device_based_initial_runtime_replacements;
+
+struct RetiredReplacementPipeline {
+  reshade::api::device* device = nullptr;
+  reshade::api::pipeline pipeline = {0u};
+  uint64_t retire_frame = 0u;
+};
+
+struct DeferredPipelineDestructionState {
+  std::shared_mutex mutex;
+  std::unordered_map<reshade::api::device*, uint64_t> frame_counts;
+  std::vector<RetiredReplacementPipeline> retired_pipelines;
+};
+
+static DeferredPipelineDestructionState deferred_pipeline_destruction;
+
+static void DestroyOrDeferReplacementPipeline(
+    reshade::api::device* device,
+    reshade::api::pipeline replacement) {
+  if (device == nullptr || replacement.handle == 0u) return;
+  const auto api = device->get_api();
+  if (api == reshade::api::device_api::d3d12 || api == reshade::api::device_api::vulkan) {
+    const std::unique_lock lock(deferred_pipeline_destruction.mutex);
+    const auto current_frame = deferred_pipeline_destruction.frame_counts[device];
+    deferred_pipeline_destruction.retired_pipelines.push_back({
+        .device = device,
+        .pipeline = replacement,
+        .retire_frame = current_frame + 6u,
+    });
+    return;
+  }
+  device->destroy_pipeline(replacement);
+}
 }  // namespace internal
 
 static void QueueCompileTimeReplacement(
@@ -668,7 +711,7 @@ static void AddRuntimeReplacement(
     });
   }
   for (const auto replacement : replacements_to_destroy) {
-    device->destroy_pipeline(replacement);
+    internal::DestroyOrDeferReplacementPipeline(device, replacement);
   }
 }
 
@@ -701,10 +744,44 @@ static void RemoveRuntimeReplacements(reshade::api::device* device, const std::u
     }
   }
   for (const auto replacement : replacements_to_destroy) {
-    device->destroy_pipeline(replacement);
+    internal::DestroyOrDeferReplacementPipeline(device, replacement);
   }
 
   runtime_replacement_count -= hashes_to_remove.size();
+}
+
+// flush_all assumes the device is already idle (such as during destroy_device).
+static void DrainDeferredReplacementPipelines(
+    reshade::api::device* device,
+    bool flush_all = false) {
+  if (device == nullptr) return;
+  std::vector<reshade::api::pipeline> pipelines_to_destroy;
+  {
+    const std::unique_lock lock(internal::deferred_pipeline_destruction.mutex);
+    auto& retired = internal::deferred_pipeline_destruction.retired_pipelines;
+    if (flush_all) {
+      internal::deferred_pipeline_destruction.frame_counts.erase(device);
+      std::erase_if(retired, [&](const internal::RetiredReplacementPipeline& entry) {
+        if (entry.device == device) {
+          pipelines_to_destroy.push_back(entry.pipeline);
+          return true;
+        }
+        return false;
+      });
+    } else {
+      const uint64_t current_frame = ++internal::deferred_pipeline_destruction.frame_counts[device];
+      std::erase_if(retired, [&](const internal::RetiredReplacementPipeline& entry) {
+        if (entry.device == device && current_frame >= entry.retire_frame) {
+          pipelines_to_destroy.push_back(entry.pipeline);
+          return true;
+        }
+        return false;
+      });
+    }
+  }
+  for (const auto pipeline : pipelines_to_destroy) {
+    device->destroy_pipeline(pipeline);
+  }
 }
 
 [[deprecated("Use state::GetBoundShaderPipeline; this reconstructed snapshot is invalidated by the next lookup on this thread.")]]
