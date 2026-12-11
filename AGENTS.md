@@ -26,8 +26,10 @@ Nested `AGENTS.md` files require `chat.useNestedAgentsMdFiles` to be enabled in 
 Project workflow skills live under `.agents/skills/<name>/SKILL.md`. When a request matches one of these domains, read the matching skill before planning or editing:
 
 - `setup-game-mod-dev` - starting or resuming game mod development, DevKit setup, build targets, links, and baseline verification.
+- `auto-hdr-mod` - end-to-end HDR mod bootstrap from DevKit MCP snapshots and multi-scene playtest regression checklists.
 - `swapchain-resource-analysis` - swapchain/output tracing, resource formats, `SwapChainPass`, proxy resources, SDR/HDR output state, and rejecting final-SDR inverse-tonemap approaches.
 - `handle-sdr-tonemap-lut` - shader-side tonemap, hard clip, LUT/color-grade, RenoDRT, PsychoV, and HDR bridge work after target signals are proven.
+- `compare-tonemappers` - objective comparison of candidate tonemappers/presets (`Vanilla+`, `RenoDRT`, `PsychoV`, `ACES`, `Neutwo`) via `devkit_compare_tonemappers`, OKLab hue-twist/SDR-fidelity scorecards, and synthetic HDR stress tests.
 - `analysis-graphing` - dark-theme plots, curve comparisons, hue sweeps, LUT statistics, and other analysis figures.
 - `hdr-test-pattern-generation` - deterministic SDR/HDR ramps, charts, sweeps, color bars, and synthetic validation images.
 - `bt2020-png-generation` - BT.2020/BT.2100 PQ PNG output, cICP/ICC signaling, and HDR PNG validation.
