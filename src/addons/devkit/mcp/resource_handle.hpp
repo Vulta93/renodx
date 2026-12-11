@@ -8,6 +8,7 @@
 #include <charconv>
 #include <cstdint>
 #include <format>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -17,12 +18,12 @@
 
 namespace renodx::addons::devkit::mcp::resource_handle {
 
-[[nodiscard]] inline std::uint64_t GetRequired(
+[[nodiscard]] inline std::optional<std::uint64_t> GetOptional(
     const renodx::utils::mcp::json& arguments,
-  std::string_view key) {
+    std::string_view key) {
   const auto* value = renodx::utils::mcp::arguments::FindValue(arguments, key);
   if (value == nullptr || value->is_null()) {
-    throw std::runtime_error(std::format("{} is required.", key));
+    return std::nullopt;
   }
 
   if (value->is_number_unsigned()) {
@@ -54,6 +55,16 @@ namespace renodx::addons::devkit::mcp::resource_handle {
   }
 
   return parsed;
+}
+
+[[nodiscard]] inline std::uint64_t GetRequired(
+    const renodx::utils::mcp::json& arguments,
+    std::string_view key) {
+  const auto parsed = GetOptional(arguments, key);
+  if (!parsed.has_value()) {
+    throw std::runtime_error(std::format("{} is required.", key));
+  }
+  return parsed.value();
 }
 
 }  // namespace renodx::addons::devkit::mcp::resource_handle

@@ -15,6 +15,7 @@
 #include <string_view>
 #include <vector>
 
+#include "../../../utils/mcp/arguments.hpp"
 #include "../../../utils/mcp/types.hpp"
 #include "shader_hash.hpp"
 #include "shader_summary.hpp"
@@ -23,6 +24,7 @@ namespace renodx::addons::devkit::mcp::shader_inspection {
 
 using json = renodx::utils::mcp::json;
 using ToolResult = renodx::utils::mcp::ToolResult;
+namespace mcp_arguments = renodx::utils::mcp::arguments;
 
 enum class ViewMode : std::uint8_t {
   SUMMARY = 0b00000000,
@@ -243,6 +245,28 @@ inline ToolResult HandleGetShaderTool(const json& arguments, const ToolContext& 
   const auto shader_hash = shader_hash::GetRequired(arguments, "shaderHash");
   const auto view_mode = internal::GetRequestedViewMode(arguments);
   const auto max_text_length = internal::GetOptionalMaxTextLength(arguments, "maxTextLength");
+  const auto requested_fields = [&arguments]() -> std::optional<std::vector<std::string>> {
+    const auto* value = mcp_arguments::FindValue(arguments, "fields");
+    if (value == nullptr || value->is_null()) {
+      return std::nullopt;
+    }
+    if (!value->is_array()) {
+      throw std::runtime_error("fields must be an array of strings.");
+    }
+    std::vector<std::string> fields;
+    fields.reserve(value->size());
+    for (const auto& entry : *value) {
+      if (!entry.is_string()) {
+        throw std::runtime_error("fields must be an array of strings.");
+      }
+      const auto field_name = entry.get<std::string>();
+      if (field_name.empty()) {
+        throw std::runtime_error("fields entries must not be empty.");
+      }
+      fields.push_back(field_name);
+    }
+    return fields;
+  }();
   auto shader_summary = context.get_shader_summary(device_index, shader_hash);
 
   json result = {
@@ -286,6 +310,19 @@ inline ToolResult HandleGetShaderTool(const json& arguments, const ToolContext& 
 
   if (!sections.empty()) {
     result["sections"] = sections;
+  }
+
+  if (requested_fields.has_value() && !requested_fields->empty()) {
+    json projected = json::object();
+    if (result.contains("shaderHash")) {
+      projected["shaderHash"] = result["shaderHash"];
+    }
+    for (const auto& field : *requested_fields) {
+      if (result.contains(field)) {
+        projected[field] = result[field];
+      }
+    }
+    result = std::move(projected);
   }
 
   auto text = std::format(

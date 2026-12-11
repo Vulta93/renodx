@@ -7,10 +7,14 @@
 
 #include <d3d11.h>
 #include <d3d12.h>
+#include <d3d9.h>
 #include <Windows.h>
+#include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <cctype>
 #include <charconv>
@@ -24,16 +28,23 @@
 #include <exception>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <initializer_list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <ranges>
+#include <set>
 #include <shared_mutex>
 #include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -46,10 +57,14 @@
 #include "../../utils/data.hpp"
 #include "../../utils/date.hpp"
 #include "../../utils/descriptor.hpp"
+#include "../../utils/detour.hpp"
 #include "../../utils/device.hpp"
 #include "../../utils/device_proxy.hpp"
 #include "../../utils/device_upgrade.hpp"
+#include "../../utils/exr.hpp"
+#include "../../utils/float16.hpp"
 #include "../../utils/format.hpp"
+#include "../../utils/gpu_fence.hpp"
 #include "../../utils/icons.hpp"
 #include "../../utils/mcp/server.hpp"
 #include "../../utils/path.hpp"
@@ -69,19 +84,33 @@
 #include "../../utils/swapchain.hpp"
 #include "../../utils/trace.hpp"
 #include "./formatting.hpp"
+#include "./mcp/anomaly_monitor.hpp"
+#include "./mcp/constant_diff.hpp"
 #include "./mcp/device_selection.hpp"
 #include "./mcp/device_summary.hpp"
 #include "./mcp/draw_summary.hpp"
+#include "./mcp/gpu_timing.hpp"
 #include "./mcp/live_shaders.hpp"
+#include "./mcp/mod_scaffold.hpp"
+#include "./mcp/mod_settings.hpp"
 #include "./mcp/resource_analysis.hpp"
+#include "./mcp/resource_chain.hpp"
 #include "./mcp/resource_clone.hpp"
 #include "./mcp/resource_view_summary.hpp"
 #include "./mcp/runtime.hpp"
 #include "./mcp/server_session.hpp"
 #include "./mcp/shader_inspection.hpp"
+#include "./mcp/shader_similarity.hpp"
 #include "./mcp/shader_summary.hpp"
 #include "./mcp/snapshot_tools.hpp"
+#include "./mcp/split_screen.hpp"
+#include "./mcp/swapchain_info.hpp"
 #include "./mcp/texture_replace.hpp"
+#include "./mcp/tonemap_compare.hpp"
+#include "./mcp/ui_audit.hpp"
+#include "./mcp/upgrade_suggest.hpp"
+#include "./mcp/watch_region.hpp"
+#include "./mcp/watch_region_opengl.hpp"
 #include "./tools_path.hpp"
 
 namespace {
@@ -90,18 +119,31 @@ using json = renodx::utils::mcp::json;
 using ToolResult = renodx::utils::mcp::ToolResult;
 
 namespace devkit_resource_analysis = renodx::addons::devkit::mcp::resource_analysis;
+namespace devkit_resource_chain = renodx::addons::devkit::mcp::resource_chain;
 namespace devkit_resource_clone = renodx::addons::devkit::mcp::resource_clone;
 namespace devkit_resource_view_summary = renodx::addons::devkit::mcp::resource_view_summary;
 namespace devkit_texture_replace = renodx::addons::devkit::mcp::texture_replace;
+namespace devkit_watch_region = renodx::addons::devkit::mcp::watch_region;
+namespace devkit_gpu_timing = renodx::addons::devkit::mcp::gpu_timing;
+namespace devkit_constant_diff = renodx::addons::devkit::mcp::constant_diff;
 namespace devkit_device_selection = renodx::addons::devkit::mcp::device_selection;
 namespace devkit_device_summary = renodx::addons::devkit::mcp::device_summary;
 namespace devkit_draw_summary = renodx::addons::devkit::mcp::draw_summary;
+namespace devkit_frame_overview = renodx::addons::devkit::mcp::frame_overview;
 namespace devkit_shader_inspection = renodx::addons::devkit::mcp::shader_inspection;
+namespace devkit_shader_similarity = renodx::addons::devkit::mcp::shader_similarity;
 namespace devkit_shader_summary = renodx::addons::devkit::mcp::shader_summary;
 namespace devkit_live_shaders = renodx::addons::devkit::mcp::live_shaders;
 namespace devkit_mcp_runtime = renodx::addons::devkit::mcp::runtime;
 namespace devkit_mcp_server_session = renodx::addons::devkit::mcp::server_session;
+namespace devkit_mod_scaffold = renodx::addons::devkit::mcp::mod_scaffold;
 namespace devkit_snapshot_tools = renodx::addons::devkit::mcp::snapshot_tools;
+namespace devkit_anomaly_monitor = renodx::addons::devkit::mcp::anomaly_monitor;
+namespace devkit_split_screen = renodx::addons::devkit::mcp::split_screen;
+namespace devkit_swapchain_info = renodx::addons::devkit::mcp::swapchain_info;
+namespace devkit_tonemap_compare = renodx::addons::devkit::mcp::tonemap_compare;
+namespace devkit_ui_audit = renodx::addons::devkit::mcp::ui_audit;
+namespace devkit_upgrade_suggest = renodx::addons::devkit::mcp::upgrade_suggest;
 namespace devkit_tools_path = renodx::addons::devkit::tools_path;
 
 using renodx::addons::devkit::formatting::FormatHandle;
@@ -117,7 +159,13 @@ inline constexpr std::wstring_view DEVKIT_MCP_PIPE_PREFIX = L"renodx-devkit-mcp"
 std::atomic<reshade::api::device*> snapshot_device = nullptr;
 std::atomic<reshade::api::device*> snapshot_queued_device = nullptr;
 std::atomic<uint32_t> snapshot_submission_counter = 0u;
-auto devkit_mcp_session = devkit_mcp_server_session::Create(DEVKIT_MCP_PIPE_PREFIX);
+// Numbers each command list recording (reset) and each snapshot started, so that a key or id names one of them only:
+// D3D12/Vulkan lists can be reset and re-recorded within one frame, restarting their command numbers.
+std::atomic<uint64_t> command_list_recordings = 0u;
+std::atomic<uint64_t> snapshots_started = 0u;
+// Never destroyed: on process termination the CRT would run its destructor, whose Stop touches locks and threads the
+// terminated process left in any state. AddonUninit and DllMain stop it explicitly instead.
+auto& devkit_mcp_session = *new devkit_mcp_server_session::Session(devkit_mcp_server_session::Create(DEVKIT_MCP_PIPE_PREFIX));
 std::atomic<uint32_t> devkit_primary_device_api = 0u;
 
 std::atomic_bool snapshot_trace_with_snapshot = false;
@@ -131,8 +179,24 @@ std::atomic_bool snapshot_pane_show_non_executed_command_lists = false;
 std::atomic_bool shaders_pane_show_vertex_shaders = false;
 std::atomic_bool shaders_pane_show_pixel_shaders = true;
 std::atomic_bool shaders_pane_show_compute_shaders = true;
+// On by default (no GPU cost measured at 0.1 ms resolution: one spot, DOOM 2016, RTX 5070 Ti; side effects in
+// docs/DEVKIT_MCP.md): adds copy-source usage to the game's Vulkan images at creation, so devkit_watch_region can copy
+// them.
+std::atomic_bool watch_region_copy_source_usage = true;
+// On by default (Gaetano, 2026-10-28; GPU cost not measured yet): adds copy-source usage to the game's Vulkan uniform
+// buffers at creation, so snapshots can copy their values for devkit_get_draw.
+std::atomic_bool constant_buffer_copy_source_usage = true;
 
-uint32_t skip_draw_count = 0;
+// MCP waitForKey: the virtual key the one waiting tool call waits for (0 when none), and the presses OnReShadePresent saw
+// for it.
+struct CaptureKeyState {
+  std::shared_mutex mutex;
+  uint32_t armed_key = 0u;
+  uint32_t presses = 0u;
+};
+CaptureKeyState capture_key_state;
+
+std::atomic_uint32_t skip_draw_count = 0;
 
 [[nodiscard]] bool SupportsSnapshotSubmissionOrder(reshade::api::device_api api) {
   return api == reshade::api::device_api::d3d12
@@ -157,6 +221,35 @@ struct ResourceBind {
   uint32_t space = 0;
 };
 
+// A named constant from the shader's own reflection (its disassembly, or the linked GL program's active uniforms): a
+// DXBC or DXIL cbuffer member (words from the buffer start), an SM2/3 constant table entry (float and int register N
+// at word 4 * N, bool register N at word N), a SPIR-V push constant block member (word = byte Offset / 4, as
+// vkCmdPushConstants addresses it) or an OpenGL program uniform (word = 4 * location, where ReShade puts glUniform*
+// values).
+struct ConstantVariable {
+  enum class RegisterSet : std::uint8_t {
+    CONSTANT_BUFFER = 0,
+    FLOAT4 = 1,
+    INT4 = 2,
+    BOOL = 3,
+    PUSH_CONSTANT = 4,
+    UNIFORM_LOCATION = 5,
+  } register_set = RegisterSet::CONSTANT_BUFFER;
+  uint32_t slot = 0;
+  uint32_t space = 0;
+  uint32_t first_word = 0;
+  uint32_t word_count = 0;
+  std::string name;
+};
+
+// The reflected constants that name a range of pushed values: their register set and, for D3D12 root constants, the
+// constant buffer register and space the root parameter maps to.
+struct ConstantVariableSource {
+  ConstantVariable::RegisterSet register_set = ConstantVariable::RegisterSet::CONSTANT_BUFFER;
+  uint32_t slot = 0;
+  uint32_t space = 0;
+};
+
 using ShaderTextResult = std::variant<std::nullopt_t, std::exception, std::string>;
 
 struct ShaderDetails {
@@ -169,6 +262,8 @@ struct ShaderDetails {
   std::optional<renodx::utils::shader::compiler::watcher::CustomShader> disk_shader = std::nullopt;
   reshade::api::pipeline_stage shader_type = static_cast<reshade::api::pipeline_stage>(0);
   std::optional<std::vector<ResourceBind>> resource_binds = std::nullopt;
+  // Parsed with resource_binds and shared with every recorded draw of the shader; empty when the reflection was stripped.
+  std::shared_ptr<const std::vector<ConstantVariable>> constant_variables;
   std::string entrypoint;
 
   bool bypass_draw = false;
@@ -184,13 +279,40 @@ struct ShaderDetails {
       "Add-on",
       "File",
   };
+  // The names devkit_set_shader_source takes and the MCP tools report.
+  constexpr static const char* SHADER_SOURCE_MCP_NAMES[] = {
+      "original",
+      "addon",
+      "file",
+  };
+
+  [[nodiscard]] bool HasCompiledDiskShader() const {
+    return disk_shader.has_value() && !disk_shader->removed && disk_shader->IsCompilationOK();
+  }
+
+  [[nodiscard]] static std::optional<ShaderSource> ParseShaderSourceMcpName(std::string_view name) {
+    for (size_t index = 0u; index < std::size(SHADER_SOURCE_MCP_NAMES); ++index) {
+      if (name == SHADER_SOURCE_MCP_NAMES[index]) return static_cast<ShaderSource>(index);
+    }
+    return std::nullopt;
+  }
 };
 
 struct PendingLiveShaderRequest {
   enum class Operation : std::uint8_t {
     LOAD = 0,
     UNLOAD = 1,
+    SET_SOURCE = 2,
+    SET_BYPASS = 3,
   } operation = Operation::LOAD;
+  // LOAD.
+  bool dry_run = false;
+  // SET_SOURCE and SET_BYPASS.
+  uint32_t shader_hash = 0u;
+  // SET_SOURCE.
+  ShaderDetails::ShaderSource source = ShaderDetails::ShaderSource::ORIGINAL_SHADER;
+  // SET_BYPASS.
+  bool bypass_draw = false;
   std::mutex mutex;
   std::condition_variable cv;
   bool started = false;
@@ -217,13 +339,108 @@ struct ResourceViewDetails {
   bool is_res_upgraded = false;
   bool is_rtv_cloned = false;
   bool is_res_cloned = false;
+  // The format the game created the resource with, before a RenoDX upgrade changed it in place.
+  reshade::api::format original_format = reshade::api::format::unknown;
 };
 
 struct PipelineBindDetails {
   reshade::api::pipeline pipeline;
   reshade::api::pipeline_stage pipeline_stage;
   std::vector<uint32_t> shader_hashes;
+  // Original hashes whose replacement was in effect when the draw was recorded: the pipeline was created with it, or
+  // its bind-time replacement pipeline was built for that stage.
+  std::vector<uint32_t> replaced_shader_hashes;
 };
+
+// 32-bit values pushed for one layout parameter and stage set (D3D12 root constants, Vulkan push constants, D3D9 shader
+// constants, OpenGL uniforms). In command list state, values is indexed by value offset and first_written is the lowest
+// offset written; in a recorded draw, values holds the captured words starting at offset first_written.
+struct PushConstantValues {
+  uint32_t first_written = UINT32_MAX;
+  std::vector<uint32_t> values;
+  // One flag per word of values: whether a push wrote it (gaps between writes are zero-filled).
+  std::vector<bool> written;
+  // Recorded draws only: values and written were cut at MAX_CAPTURED_PUSH_CONSTANT_VALUES words.
+  bool values_truncated = false;
+  // Recorded draws only: the reflected constants that name these values, std::nullopt when nothing does.
+  std::optional<ConstantVariableSource> named_by = std::nullopt;
+  // Recorded D3D9 draws only: float registers read from the device at the draw (Get*ShaderConstantF), not from pushes.
+  bool read_from_device = false;
+};
+
+// Layout handle, layout parameter, stages and, on OpenGL, the program current when the glUniform* call was made (uniform
+// values are program state, but ReShade reports them all through one context-wide layout); 0 on other APIs.
+using PushConstantKey = std::tuple<uint64_t, uint32_t, reshade::api::shader_stage, uint32_t>;
+
+// One D3D9 fixed-function texture stage, D3DTSS_* values as the device held them at the draw.
+struct D3D9TextureStage {
+  uint32_t stage = 0u;
+  DWORD color_op = 0u;
+  DWORD color_arg0 = 0u;
+  DWORD color_arg1 = 0u;
+  DWORD color_arg2 = 0u;
+  DWORD alpha_op = 0u;
+  DWORD alpha_arg0 = 0u;
+  DWORD alpha_arg1 = 0u;
+  DWORD alpha_arg2 = 0u;
+  DWORD result_arg = 0u;
+  // D3DTSS_CONSTANT, the value a D3DTA_CONSTANT argument reads (D3DCOLOR).
+  DWORD constant = 0u;
+  // D3DTSS_BUMPENVLSCALE and D3DTSS_BUMPENVLOFFSET, which D3DTOP_BUMPENVMAPLUMINANCE applies.
+  float bump_luminance_scale = 0.f;
+  float bump_luminance_offset = 0.f;
+};
+
+struct D3D9FixedFunction {
+  // Stages up to the first whose COLOROP is D3DTOP_DISABLE.
+  std::vector<D3D9TextureStage> stages;
+  DWORD texture_factor = 0u;
+  bool specular_enable = false;
+  // The device had a pixel shader bound although the game bound none: an add-on drew this draw with its own shader.
+  bool device_pixel_shader_bound = false;
+};
+
+// D3D9 state a port of the draw has to reproduce, as the device held it at the draw; default values are left out.
+struct D3D9DrawState {
+  DWORD fvf = 0u;
+  // The vertex declaration's elements, without the D3DDECL_END terminator.
+  std::vector<D3DVERTEXELEMENT9> vertex_elements;
+  // D3DRS_ALPHAFUNC and D3DRS_ALPHAREF while D3DRS_ALPHATESTENABLE is set.
+  std::optional<std::pair<DWORD, DWORD>> alpha_test = std::nullopt;
+  struct TextureCoordinateIndex {
+    uint32_t stage = 0u;
+    DWORD value = 0u;
+  };
+  // Stages whose D3DTSS_TEXCOORDINDEX is not their own stage number (the default); fixed-function vertex processing only.
+  std::vector<TextureCoordinateIndex> texture_coordinate_indexes;
+  struct TextureTransform {
+    uint32_t stage = 0u;
+    DWORD flags = 0u;
+    // D3DTS_TEXTUREn, which only fixed-function vertex processing applies (no vertex shader bound).
+    std::optional<D3DMATRIX> matrix = std::nullopt;
+  };
+  std::vector<TextureTransform> texture_transforms;
+  struct BumpEnvironment {
+    uint32_t stage = 0u;
+    std::array<float, 4> matrix = {};
+    DWORD address_u = 0u;
+  };
+  std::vector<BumpEnvironment> bump_environments;
+  struct SamplerFilter {
+    uint32_t sampler = 0u;
+    DWORD mag_filter = 0u;
+    DWORD min_filter = 0u;
+    bool srgb_texture = false;
+  };
+  // D3DRS_SRGBWRITEENABLE; std::nullopt when the read failed.
+  std::optional<bool> srgb_write_enable = std::nullopt;
+  std::vector<SamplerFilter> sampler_filters;
+};
+
+constexpr uint64_t MAX_CAPTURED_CONSTANT_BUFFER_BYTES = 4096u;
+// The readback buffer for one snapshot's Vulkan uniform buffer copies; ranges past it are not copied.
+constexpr uint64_t MAX_CONSTANT_BUFFER_COPY_BYTES = 32u * 1024u * 1024u;
+constexpr size_t MAX_CAPTURED_PUSH_CONSTANT_VALUES = 1024u;
 
 struct DrawDetails {
   enum class DrawMethods : std::uint8_t {
@@ -231,21 +448,43 @@ struct DrawDetails {
     DRAW,
     DRAW_INDEXED,
     DISPATCH,
-    COPY
+    COPY,
+    RESOLVE
   } draw_method;
 
   std::chrono::time_point<std::chrono::system_clock> timestamp;
   uint64_t cmd_list_handle = 0u;
   uint32_t cmd_list_draw_index = 0u;
+  uint64_t cmd_list_recording = 0u;
   uint32_t submission_order = 0u;
   std::map<std::pair<uint32_t, uint32_t>, ResourceViewDetails> srv_binds;
   std::map<std::pair<uint32_t, uint32_t>, ResourceViewDetails> uav_binds;
   std::map<std::pair<uint32_t, uint32_t>, reshade::api::buffer_range> constants;
+  enum class ConstantBufferValuesSource : std::uint8_t {
+    UNSUPPORTED_API,
+    CPU_CACHE,
+    CPU_MAPPED,
+    GPU_COPY,
+  };
+  ConstantBufferValuesSource constant_buffer_values_source = ConstantBufferValuesSource::UNSUPPORTED_API;
+  // Copied while the draw is recorded, since games rewrite the same constant buffer between draws. std::nullopt is a
+  // buffer the constants tracker does not know (CPU_CACHE: Trace Constant Buffers off at startup) or one that was not
+  // read (CPU_MAPPED: untracked or released, not a buffer, GPU-only or reserved, empty, or Map failed). GPU_COPY
+  // (Vulkan) entries start as std::nullopt and get their bytes from the copy read back after the snapshot frame.
+  std::map<std::pair<uint32_t, uint32_t>, std::optional<std::vector<uint8_t>>> constant_buffer_bytes;
+  std::map<PushConstantKey, PushConstantValues> push_constants;
   std::map<uint32_t, ResourceViewDetails> render_targets;
   std::vector<PipelineBindDetails> pipeline_binds;
   std::optional<reshade::api::blend_desc> blend_desc = std::nullopt;
   std::optional<reshade::api::rasterizer_desc> rasterizer_desc = std::nullopt;
+  // D3D9 draws the game issued without a pixel shader.
+  std::optional<D3D9FixedFunction> d3d9_fixed_function = std::nullopt;
+  // Every D3D9 draw (not on a pure device).
+  std::optional<D3D9DrawState> d3d9_state = std::nullopt;
   std::optional<std::vector<ResourceBind>> resource_binds = std::nullopt;
+  std::shared_ptr<const std::vector<ConstantVariable>> constant_variables;
+  // D3D9: the vertex shader's constant table, which names its float constants.
+  std::shared_ptr<const std::vector<ConstantVariable>> vertex_constant_variables;
 
   reshade::api::resource copy_source = {0u};
   reshade::api::resource copy_destination = {0u};
@@ -273,6 +512,7 @@ struct DrawDetails {
       case DrawMethods::DRAW_INDEXED: return "DrawIndexed";
       case DrawMethods::DISPATCH:     return "Dispatch";
       case DrawMethods::COPY:         return "Copy";
+      case DrawMethods::RESOLVE:      return "Resolve";
       default:                        return "Unknown";
     }
   }
@@ -329,11 +569,17 @@ struct __declspec(uuid("3224946b-5c5f-478a-8691-83fbb9f88f1b")) CommandListData 
   std::map<std::pair<uint32_t, uint32_t>, ResourceViewDetails> pixel_uav_binds;
   std::map<std::pair<uint32_t, uint32_t>, ResourceViewDetails> compute_srv_binds;
   std::map<std::pair<uint32_t, uint32_t>, ResourceViewDetails> compute_uav_binds;
-  std::map<std::pair<uint32_t, uint32_t>, reshade::api::buffer_range> constants;
+  std::map<std::pair<uint32_t, uint32_t>, reshade::api::buffer_range> pixel_constants;
+  std::map<std::pair<uint32_t, uint32_t>, reshade::api::buffer_range> compute_constants;
+  std::map<PushConstantKey, PushConstantValues> push_constants;
+  // The value of snapshots_started when push_constants was last emptied.
+  uint64_t push_constants_snapshot_id = 0u;
   std::map<uint32_t, ResourceViewDetails> render_targets;
   std::optional<reshade::api::blend_desc> blend_desc = std::nullopt;
   std::optional<reshade::api::rasterizer_desc> rasterizer_desc = std::nullopt;
   uint32_t draw_counter = 0u;
+  // Which recording of the command list this is (see command_list_recordings).
+  uint64_t recording = 0u;
 
   // std::vector<PipelineBindDetails> pipeline_binds;
 };
@@ -373,6 +619,7 @@ ResourceViewDetails GetResourceViewDetails(reshade::api::resource_view resource_
     details.clone_resource_desc = resource_info.clone_desc;
     details.is_res_upgraded = resource_info.upgraded;
     details.is_res_cloned = resource_info.clone_enabled;
+    details.original_format = (resource_info.upgraded ? resource_info.fallback_desc.texture.format : resource_info.desc.texture.format);
     details.is_swapchain = resource_info.is_swap_chain;
     details.initial_upload = resource_info.initial_upload;
     details.latest_upload = resource_info.latest_upload;
@@ -392,8 +639,30 @@ ResourceViewDetails GetResourceViewDetails(reshade::api::resource_view resource_
   return details;
 }
 
+// devkit_shader_coverage: which replaced shaders (a game mod's or a live file) drew while a recording ran.
+struct ShaderCoverageEntry {
+  uint64_t draws = 0u;
+  uint64_t frames_seen = 0u;
+  uint64_t first_frame = 0u;
+  uint64_t last_frame = 0u;
+};
+
+struct ShaderCoverage {
+  std::shared_mutex mutex;
+  uint64_t frame = 0u;
+  std::chrono::steady_clock::time_point started;
+  std::chrono::steady_clock::time_point stopped;
+  // Replaced hashes at start, with where the replacement comes from ("addon", "file" or both).
+  std::unordered_map<uint32_t, std::string> watched;
+  std::unordered_map<uint32_t, ShaderCoverageEntry> entries;
+};
+
 struct __declspec(uuid("0190ec1a-2e19-74a6-ad41-4df0d4d8caed")) DeviceData {
   reshade::api::device* device;
+  // The latest snapshot started on this device (see snapshots_started).
+  uint64_t snapshot_id = 0u;
+  // The latest snapshot whose end-of-frame processing (sorting, usage maps) finished on this device.
+  uint64_t completed_snapshot_id = 0u;
   std::unordered_map<uint32_t, ShaderDetails> shader_details;
   // std::vector<CommandListData> command_list_data;
   std::vector<DrawDetails> draw_details_list;
@@ -402,9 +671,20 @@ struct __declspec(uuid("0190ec1a-2e19-74a6-ad41-4df0d4d8caed")) DeviceData {
   std::unordered_map<uint64_t, std::unordered_map<reshade::api::format, reshade::api::resource_view>> preview_srvs;
   std::shared_mutex mutex;
   std::unordered_map<uint64_t, reshade::api::blend_desc> pipeline_blends;
+  // OpenGL uniform names per program, read once per snapshot (program names can be reused between snapshots).
+  std::unordered_map<uint32_t, std::shared_ptr<const std::vector<ConstantVariable>>> gl_program_uniforms;
+  // D3D12 constant buffer ranges read during the running snapshot, keyed by buffer, offset, captured size and command list
+  // recording (unique across command lists): the draws of one recording sharing a range (per-view or per-pass buffers)
+  // read its upload memory, slow to read from the CPU, only once. They all execute after the recording, so they normally
+  // read the same bytes; another recording can run after the game rewrote the range. Only successful reads are kept.
+  std::map<std::tuple<uint64_t, uint64_t, uint64_t, uint64_t>, std::vector<uint8_t>> snapshot_mapped_constant_buffer_bytes;
 
   reshade::api::effect_runtime* runtime = nullptr;
   std::deque<std::shared_ptr<devkit_resource_analysis::PendingRequest>> pending_resource_analysis_requests;
+  // measurePoint 'frame_end' requests, processed in reshade_present.
+  std::deque<std::shared_ptr<devkit_resource_analysis::PendingRequest>> pending_frame_end_resource_analysis_requests;
+  // Vulkan frame_end requests whose back-buffer copy was recorded in reshade_present, analyzed in finish_present.
+  std::deque<std::shared_ptr<devkit_resource_analysis::PendingRequest>> pending_vulkan_frame_end_analyses;
   std::deque<std::shared_ptr<PendingLiveShaderRequest>> pending_live_shader_requests;
 
   std::unordered_map<uint32_t, std::set<uint32_t>> shader_draw_indexes;
@@ -419,8 +699,46 @@ struct __declspec(uuid("0190ec1a-2e19-74a6-ad41-4df0d4d8caed")) DeviceData {
   std::optional<reshade::api::swapchain_desc> primary_swapchain_desc = std::nullopt;
   HWND primary_swapchain_hwnd = nullptr;
   bool primary_swapchain_is_flip = false;
+
+  struct SwapchainNativeState {
+    uint64_t swapchain_handle = 0u;
+    HWND hwnd = nullptr;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    uint32_t buffer_count = 0u;
+    reshade::api::format format = reshade::api::format::unknown;
+    std::optional<DXGI_FORMAT> dxgi_format = std::nullopt;
+    std::optional<DXGI_SWAP_EFFECT> dxgi_swap_effect = std::nullopt;
+    uint32_t flags = 0u;
+    bool is_flip = false;
+    reshade::api::color_space reshade_color_space = reshade::api::color_space::unknown;
+    std::optional<DXGI_COLOR_SPACE_TYPE> tracked_set_color_space = std::nullopt;
+    std::optional<devkit_swapchain_info::DisplayHdrInfo> cached_display = std::nullopt;
+    uint64_t last_output_refresh_present = 0u;
+  };
+  std::unordered_map<reshade::api::swapchain*, SwapchainNativeState> swapchain_native_states;
+  reshade::api::swapchain* primary_telemetry_swapchain = nullptr;
+  uint64_t present_count = 0u;
   bool is_d3d9_ex = false;
+  // D3DCREATE_PUREDEVICE, reported by devkit_status: Direct3D documents no Get* state calls for it, but in Prince of
+  // Persia: The Sands of Time (GOG, Windows 11) the runtime answered them correctly, so the snapshot reads its state too.
+  bool is_d3d9_pure_device = false;
+  // The D3D11 device a RenoDX Display Proxy presents the game's frames on. It is listed only for the measuring tools
+  // (devkit_analyze_resource, devkit_watch_region): no snapshots, shader tracking, live shaders or clones.
+  bool is_display_proxy = false;
+  // Views the Devkit creates on the Display Proxy's back buffers. The proxy draws through the ReShade API, which raises
+  // no init_resource_view, so without these the back buffers have no tracked view for the measuring tools. The back
+  // buffer and its desc are kept for devkit_status, which runs on the MCP thread and must not call the proxy's
+  // single-threaded D3D11 device.
+  struct DisplayProxyBackBufferView {
+    reshade::api::resource_view view = {0u};
+    reshade::api::resource back_buffer = {0u};
+    reshade::api::resource_desc back_buffer_desc;
+  };
+  std::unordered_map<reshade::api::swapchain*, std::vector<DisplayProxyBackBufferView>> display_proxy_back_buffer_views;
   bool has_synced_addon_shaders = false;
+  devkit_watch_region::Watcher watch_region_watcher;
+  devkit_gpu_timing::Timer gpu_timing_timer;
 
   ShaderDetails* GetShaderDetails(uint32_t shader_hash) {
     // assert(shader_hash != 0u);
@@ -432,6 +750,41 @@ struct __declspec(uuid("0190ec1a-2e19-74a6-ad41-4df0d4d8caed")) DeviceData {
     auto [iterator, is_new] = shader_details.emplace(shader_hash, shader_hash);
     return &iterator->second;
   }
+
+  // Read on every draw; the recording itself is guarded by shader_coverage.mutex. watched only changes while this is false.
+  std::atomic_bool shader_coverage_active = false;
+  ShaderCoverage shader_coverage;
+
+  // Read on every draw; state is guarded by anomaly_monitor.mutex.
+  std::atomic_bool anomaly_monitor_active = false;
+  devkit_anomaly_monitor::MonitorState anomaly_monitor;
+
+  struct SplitScreenState {
+    std::shared_mutex mutex;
+    bool enabled = false;
+    float position = 0.5f;
+    bool capture_requested = false;
+    bool clear_requested = false;
+    reshade::api::resource baseline_texture = {0u};
+    uint32_t baseline_width = 0u;
+    uint32_t baseline_height = 0u;
+    reshade::api::format baseline_format = reshade::api::format::unknown;
+  };
+  SplitScreenState split_screen;
+
+  // Vulkan snapshot constant values: the uniform buffer ranges copied at the snapshot frame's present, read back in
+  // finish_present (FinishConstantBufferReadback). Keyed by the bound range (buffer, offset, size as bound): the offset
+  // in readback_buffer and the bytes copied.
+  struct ConstantBufferReadback {
+    uint64_t snapshot_id = 0u;
+    reshade::api::resource readback_buffer = {0u};
+    // The effect runtime's queue the copies were recorded on, and the queue that presented the snapshot frame, whose
+    // finish_present reads them back.
+    reshade::api::command_queue* copy_queue = nullptr;
+    reshade::api::command_queue* present_queue = nullptr;
+    std::map<std::tuple<uint64_t, uint64_t, uint64_t>, std::pair<uint64_t, uint64_t>> copied_ranges;
+  };
+  std::optional<ConstantBufferReadback> constant_buffer_readback = std::nullopt;
 };
 
 [[nodiscard]] std::vector<uint8_t> LoadShaderDataForShaderHash(reshade::api::device* device, uint32_t shader_hash) {
@@ -585,12 +938,18 @@ void RunCmdDecompiler(const std::filesystem::path& cmd_decompiler_path,
       sections.disassembly = disassembly_string;
       if (renodx::utils::shader::compiler::directx::DecodeShaderVersion(shader_data).GetMajor() < 6) {
         sections.decompilation = DecompileDxbcWithCmdDecompiler(shader_data);
-      } else {
+        return sections;
+      }
+      // A shader the decompiler cannot handle keeps its disassembly. use_do_while is not a fallback: on a UE LUT builder's
+      // short-circuit branch it emitted code that compiles but runs the shared continuation twice.
+      try {
         sections.decompilation = renodx::utils::shader::decompiler::dxc::Decompiler().Decompile(
             disassembly_string,
             {
                 .flatten = true,
             });
+      } catch (const std::exception& e) {
+        sections.decompilation = e;
       }
       return sections;
     }
@@ -679,6 +1038,25 @@ std::optional<std::vector<ResourceBind>> GetResourceBindsForShaderDetails(
     std::map<std::string, SpirvVariable> variables;
     std::map<std::string, uint32_t> descriptor_sets;
     std::map<std::string, uint32_t> descriptor_bindings;
+    // Push constant block layout: member names and byte offsets per struct type, plus what sizes the members.
+    std::map<std::string, std::map<uint32_t, std::string>> member_names;
+    std::map<std::string, std::map<uint32_t, uint32_t>> member_offsets;
+    std::map<std::string, std::map<uint32_t, uint32_t>> member_matrix_strides;
+    std::map<std::string, std::set<uint32_t>> row_major_members;
+    std::map<std::string, std::vector<std::string>> struct_member_type_ids;
+    std::map<std::string, uint32_t> array_strides;
+    std::map<std::string, uint32_t> scalar_bytes;
+    struct CompositeType {
+      std::string element_type_id;  // vector: component type; matrix: column vector type
+      uint32_t element_count = 0u;
+    };
+    std::map<std::string, CompositeType> composite_types;
+    struct ArrayType {
+      std::string element_type_id;
+      std::string length_constant_id;
+    };
+    std::map<std::string, ArrayType> array_types;
+    std::map<std::string, uint32_t> constant_values;
 
     auto next_token = [](std::string_view& text) -> std::string_view {
       text = StringViewTrimStart(text);
@@ -727,6 +1105,34 @@ std::optional<std::vector<ResourceBind>> GetResourceBindsForShaderDetails(
           type_block_decorations[std::string(id)] = std::string(decoration);
           continue;
         }
+        if (decoration == "ArrayStride") {
+          FromStringView(value_token, array_strides[std::string(id)]);
+          continue;
+        }
+        continue;
+      }
+
+      if (first_token == "OpMemberName" || first_token == "OpMemberDecorate") {
+        auto type_id = next_token(rest);
+        auto member_token = next_token(rest);
+        auto value_token = next_token(rest);
+        if (type_id.empty() || member_token.empty() || value_token.empty()) continue;
+        uint32_t member = 0u;
+        FromStringView(member_token, member);
+
+        if (first_token == "OpMemberName") {
+          if (value_token.size() > 2u && value_token.front() == '"' && value_token.back() == '"') {
+            member_names[std::string(type_id)][member] = std::string(value_token.substr(1u, value_token.size() - 2u));
+          }
+          continue;
+        }
+        if (value_token == "Offset") {
+          FromStringView(next_token(rest), member_offsets[std::string(type_id)][member]);
+        } else if (value_token == "MatrixStride") {
+          FromStringView(next_token(rest), member_matrix_strides[std::string(type_id)][member]);
+        } else if (value_token == "RowMajor") {
+          row_major_members[std::string(type_id)].insert(member);
+        }
         continue;
       }
 
@@ -743,6 +1149,43 @@ std::optional<std::vector<ResourceBind>> GetResourceBindsForShaderDetails(
             .type_id = std::string(type_id),
             .storage_class = std::string(storage_class),
         };
+        continue;
+      }
+      if (opcode == "OpTypeFloat" || opcode == "OpTypeInt") {
+        uint32_t width = 0u;
+        FromStringView(next_token(rest), width);
+        scalar_bytes[std::string(first_token)] = width / 8u;
+        continue;
+      }
+      if (opcode == "OpTypeVector" || opcode == "OpTypeMatrix") {
+        auto element_type_id = next_token(rest);
+        uint32_t element_count = 0u;
+        FromStringView(next_token(rest), element_count);
+        composite_types[std::string(first_token)] = {
+            .element_type_id = std::string(element_type_id),
+            .element_count = element_count,
+        };
+        continue;
+      }
+      if (opcode == "OpTypeArray") {
+        auto element_type_id = next_token(rest);
+        auto length_id = next_token(rest);
+        array_types[std::string(first_token)] = {
+            .element_type_id = std::string(element_type_id),
+            .length_constant_id = std::string(length_id),
+        };
+        continue;
+      }
+      if (opcode == "OpTypeStruct") {
+        auto& member_type_ids = struct_member_type_ids[std::string(first_token)];
+        for (auto member_type_id = next_token(rest); !member_type_id.empty(); member_type_id = next_token(rest)) {
+          member_type_ids.emplace_back(member_type_id);
+        }
+        continue;
+      }
+      if (opcode == "OpConstant") {
+        next_token(rest);  // result type
+        FromStringView(next_token(rest), constant_values[std::string(first_token)]);
         continue;
       }
       if (opcode == "OpTypePointer") {
@@ -818,8 +1261,181 @@ std::optional<std::vector<ResourceBind>> GetResourceBindsForShaderDetails(
       shader_details->resource_binds->push_back(resource_bind);
     }
 
+    // The push constant block: members at their byte offsets. A scalar, vector, matrix (MatrixStride per column, or per
+    // row when RowMajor) or array (ArrayStride per element) is sized from its type; the next member's offset caps that
+    // size, since stride padding can overlap it, and bounds members of other types; the last of those runs to the end
+    // of the captured words. Stripped modules (spirv-remap) keep the offsets but have no member names.
+    std::vector<ConstantVariable> constant_variables;
+    for (const auto& [variable_id, variable] : variables) {
+      if (variable.storage_class != "PushConstant") continue;
+      auto block_type_id = variable.type_id;
+      if (auto pair = pointer_pointee_ids.find(block_type_id); pair != pointer_pointee_ids.end()) {
+        block_type_id = pair->second;
+      }
+      const auto offsets_pair = member_offsets.find(block_type_id);
+      const auto names_pair = member_names.find(block_type_id);
+      if (offsets_pair == member_offsets.end() || names_pair == member_names.end()) continue;
+      const auto& offsets = offsets_pair->second;
+      const auto& member_type_ids = struct_member_type_ids[block_type_id];
+      const auto& matrix_strides = member_matrix_strides[block_type_id];
+      const auto& row_majors = row_major_members[block_type_id];
+      for (const auto& [member, name] : names_pair->second) {
+        const auto offset_pair = offsets.find(member);
+        if (offset_pair == offsets.end()) continue;
+        const uint32_t first_byte = offset_pair->second;
+
+        uint32_t byte_size = UINT32_MAX;
+        if (member < member_type_ids.size()) {
+          const auto& type_id = member_type_ids[member];
+          if (auto scalar_pair = scalar_bytes.find(type_id); scalar_pair != scalar_bytes.end()) {
+            byte_size = scalar_pair->second;
+          } else if (auto array_pair = array_types.find(type_id); array_pair != array_types.end()) {
+            const auto stride_pair = array_strides.find(type_id);
+            const auto length_pair = constant_values.find(array_pair->second.length_constant_id);
+            if (stride_pair != array_strides.end() && length_pair != constant_values.end()) {
+              byte_size = stride_pair->second * length_pair->second;
+            }
+          } else if (auto composite_pair = composite_types.find(type_id); composite_pair != composite_types.end()) {
+            const auto& [element_type_id, element_count] = composite_pair->second;
+            const auto column_pair = composite_types.find(element_type_id);
+            const auto stride_pair = matrix_strides.find(member);
+            if (column_pair != composite_types.end() && stride_pair != matrix_strides.end()) {
+              const uint32_t stride_count =
+                  (row_majors.contains(member) ? column_pair->second.element_count : element_count);
+              byte_size = stride_pair->second * stride_count;
+            } else if (auto component_pair = scalar_bytes.find(element_type_id); component_pair != scalar_bytes.end()) {
+              byte_size = component_pair->second * element_count;
+            }
+          }
+        }
+        for (const auto other_first_byte : offsets | std::views::values) {
+          if (other_first_byte > first_byte) {
+            byte_size = std::min(byte_size, other_first_byte - first_byte);
+          }
+        }
+        constant_variables.push_back(ConstantVariable{
+            .register_set = ConstantVariable::RegisterSet::PUSH_CONSTANT,
+            .first_word = first_byte / 4u,
+            .word_count = (byte_size == UINT32_MAX ? UINT32_MAX : (byte_size + 3u) / 4u),
+            .name = name,
+        });
+      }
+    }
+    shader_details->constant_variables =
+        std::make_shared<const std::vector<ConstantVariable>>(std::move(constant_variables));
+
     return shader_details->resource_binds;
   }
+
+  // DXBC (SM4/5, "//" comments) and DXIL (";" comments) disassembly: "Buffer Definitions" list each cbuffer's members
+  // with absolute byte offsets (struct members too; the struct name is on its closing line); "Resource Bindings",
+  // printed after them, maps the cbuffer name to its register and space. Structured buffer layouts ("Resource bind info
+  // for") are not constant buffers.
+  const auto parse_buffer_definitions = [](std::span<const std::string_view> source_lines) {
+    std::vector<std::pair<std::string_view, ConstantVariable>> buffer_variables;
+    std::vector<size_t> open_struct_starts;
+    std::map<std::string_view, std::pair<uint32_t, uint32_t>> buffer_registers;
+    std::string_view current_buffer;
+    for (auto line : source_lines) {
+      if (!line.starts_with("//") && !line.starts_with(";")) continue;
+      static const auto BUFFER_REGEX = std::regex(R"(^(?://|;)\s+(cbuffer|tbuffer)\s+([\w$]+)\s*$)");
+      static const auto BIND_INFO_REGEX = std::regex(R"(^(?://|;)\s+Resource bind info for .*$)");
+      static const auto STRUCT_OPEN_REGEX = std::regex(R"(^(?://|;)\s+struct(?:\s+[\w.$]+)?\s*$)");
+      static const auto STRUCT_CLOSE_REGEX = std::regex(R"(^(?://|;)\s+\}\s*([\w$]+)(?:\[\d+\])?;+\s*(?://|;)\s*Offset:.*$)");
+      static const auto MEMBER_REGEX = std::regex(R"(^(?://|;)\s+(?:(row_major)\s+|column_major\s+)?(\w+)\s+(\w+)(?:\[(\d+)\])?;\s*(?://|;)\s*Offset:\s*(\d+)(?:\s+Size:\s*(\d+))?.*$)");
+      // SM5.1 and DXIL add an ID column before the register; anchor on the register and count at the end of the row.
+      static const auto BINDING_REGEX = std::regex(R"(^(?://|;)\s+([\w$]+)\s+cbuffer\s+.*\s(?:cb|CB)(\d+)(?:,\s*space(\d+))?\s+\d+\s*$)");
+
+      if (auto [buffer_kind, buffer_name] = StringViewMatch<2>(line, BUFFER_REGEX); !buffer_kind.empty()) {
+        current_buffer = (buffer_kind == "cbuffer" ? buffer_name : std::string_view());
+        open_struct_starts.clear();
+        continue;
+      }
+      if (std::regex_match(line.begin(), line.end(), BIND_INFO_REGEX)) {
+        current_buffer = {};
+        open_struct_starts.clear();
+        continue;
+      }
+      if (auto [binding_name, binding_slot, binding_space] = StringViewMatch<3>(line, BINDING_REGEX);
+          !binding_name.empty()) {
+        auto& [slot, space] = buffer_registers[binding_name];
+        FromStringView(binding_slot, slot);
+        if (!binding_space.empty()) {
+          FromStringView(binding_space, space);
+        }
+        continue;
+      }
+      if (current_buffer.empty()) continue;
+      if (std::regex_match(line.begin(), line.end(), STRUCT_OPEN_REGEX)) {
+        open_struct_starts.push_back(buffer_variables.size());
+        continue;
+      }
+      if (auto [struct_name] = StringViewMatch<1>(line, STRUCT_CLOSE_REGEX); !struct_name.empty()) {
+        if (open_struct_starts.empty()) continue;
+        // DXIL wraps each cbuffer's members in a struct named after the cbuffer: that one adds no prefix. A DXBC struct
+        // member may share the cbuffer's name (ConstantBuffer<T> on SM5.1) and keeps it.
+        if (!line.starts_with(";") || open_struct_starts.size() != 1u || struct_name != current_buffer) {
+          for (auto index = open_struct_starts.back(); index < buffer_variables.size(); ++index) {
+            auto& variable = buffer_variables[index].second;
+            variable.name = std::format("{}.{}", struct_name, variable.name);
+          }
+        }
+        open_struct_starts.pop_back();
+        continue;
+      }
+      auto [row_major, type, name, array_count, offset, size] = StringViewMatch<6>(line, MEMBER_REGEX);
+      if (name.empty()) continue;
+      uint32_t first_byte = 0;
+      FromStringView(offset, first_byte);
+      uint32_t byte_size = 0;
+      if (size.empty()) {
+        // Members inside a struct carry no size: derive it from the type with HLSL packing (column_major default),
+        // array elements starting on 16-byte boundaries.
+        static const auto TYPE_REGEX = std::regex(R"(^[a-z_0-9]*?([a-z]+)([1-4])?(?:x([1-4]))?$)");
+        auto [scalar, rows, columns] = StringViewMatch<3>(type, TYPE_REGEX);
+        uint32_t row_count = 1u;
+        uint32_t column_count = 0u;
+        if (!rows.empty()) {
+          FromStringView(rows, row_count);
+        }
+        if (!columns.empty()) {
+          FromStringView(columns, column_count);
+        }
+        const uint32_t scalar_bytes = ((scalar == "double" || type.find("64_t") != std::string_view::npos) ? 8u : 4u);
+        if (column_count == 0u) {
+          byte_size = row_count * scalar_bytes;
+        } else if (row_major.empty()) {
+          byte_size = (16u * (column_count - 1u)) + (row_count * scalar_bytes);
+        } else {
+          byte_size = (16u * (row_count - 1u)) + (column_count * scalar_bytes);
+        }
+        if (!array_count.empty()) {
+          uint32_t element_count = 1u;
+          FromStringView(array_count, element_count);
+          const uint32_t element_stride = (byte_size + 15u) & ~15u;
+          byte_size += element_stride * (element_count - 1u);
+        }
+      } else {
+        FromStringView(size, byte_size);
+      }
+      buffer_variables.emplace_back(
+          current_buffer,
+          ConstantVariable{
+              .register_set = ConstantVariable::RegisterSet::CONSTANT_BUFFER,
+              .first_word = first_byte / 4u,
+              .word_count = (byte_size + 3u) / 4u,
+              .name = std::string(name),
+          });
+    }
+    std::vector<ConstantVariable> constant_variables;
+    for (auto& [buffer_name, variable] : buffer_variables) {
+      auto pair = buffer_registers.find(buffer_name);
+      if (pair == buffer_registers.end()) continue;
+      std::tie(variable.slot, variable.space) = pair->second;
+      constant_variables.push_back(std::move(variable));
+    }
+    return std::make_shared<const std::vector<ConstantVariable>>(std::move(constant_variables));
+  };
 
   // Read texture declarations from SM5 disassembly
   if (shader_details->program_version.has_value()) {
@@ -837,6 +1453,36 @@ std::optional<std::vector<ResourceBind>> GetResourceBindsForShaderDetails(
         FromStringView(slot, resource_bind.slot);
         shader_details->resource_binds->push_back(resource_bind);
       }
+
+      // Constant table rows under "Registers": "//   name   c12   2", sizes in registers.
+      std::vector<ConstantVariable> constant_variables;
+      for (auto line : source_lines) {
+        if (!line.starts_with("//")) continue;
+        static const auto REGEX = std::regex(R"(^//\s+(\S+)\s+([cib])(\d+)\s+(\d+)\s*$)");
+        auto [name, register_type, first_register, register_count] = StringViewMatch<4>(line, REGEX);
+        if (name.empty()) continue;
+        ConstantVariable constant_variable = {.name = std::string(name)};
+        uint32_t words_per_register = 4u;
+        switch (register_type[0]) {
+          case 'i':
+            constant_variable.register_set = ConstantVariable::RegisterSet::INT4;
+            break;
+          case 'b':
+            constant_variable.register_set = ConstantVariable::RegisterSet::BOOL;
+            words_per_register = 1u;
+            break;
+          default:
+            constant_variable.register_set = ConstantVariable::RegisterSet::FLOAT4;
+            break;
+        }
+        FromStringView(first_register, constant_variable.first_word);
+        FromStringView(register_count, constant_variable.word_count);
+        constant_variable.first_word *= words_per_register;
+        constant_variable.word_count *= words_per_register;
+        constant_variables.push_back(std::move(constant_variable));
+      }
+      shader_details->constant_variables =
+          std::make_shared<const std::vector<ConstantVariable>>(std::move(constant_variables));
     } else if (shader_details->program_version->GetMajor() <= 5) {
       auto disassembly = std::get<std::string>(shader_details->disassembly);
       auto source_lines = StringViewSplitAll(disassembly, '\n');
@@ -863,6 +1509,8 @@ std::optional<std::vector<ResourceBind>> GetResourceBindsForShaderDetails(
         }
         shader_details->resource_binds->push_back(resource_bind);
       }
+
+      shader_details->constant_variables = parse_buffer_definitions(source_lines);
     } else {
       auto disassembly = std::get<std::string>(shader_details->disassembly);
       auto source_lines = StringViewSplitAll(disassembly, '\n');
@@ -882,6 +1530,7 @@ std::optional<std::vector<ResourceBind>> GetResourceBindsForShaderDetails(
         }
         metadata_map[variable_name] = values;
       }
+      shader_details->constant_variables = parse_buffer_definitions(source_lines);
 
       auto resource_list_metadata = metadata_map["!dx.resources"];
 
@@ -1030,7 +1679,186 @@ const std::vector<std::pair<const char*, const char*>> SETTING_NAV_TITLES = {
     {"Info", renodx::utils::icons::View(renodx::utils::icons::INFO_CIRCLE)},
 };
 
-bool setting_auto_dump = false;
+// Read by present and devkit_auto_dump; the overlay and present (for devkit_auto_dump) write it and save it to ReShade.ini.
+std::atomic_bool setting_auto_dump = false;
+// devkit_auto_dump changed the setting; present saves it, since ReShade's ini cache is flushed on that thread.
+std::atomic_bool auto_dump_save_requested = false;
+// The overlay's Dump Shaders item; present runs the dump, outside the overlay's device lock.
+std::atomic_bool dump_shaders_requested = false;
+// Shaders dumped as the game first created them (Auto Dump or Dump Shaders), oldest first, for devkit_auto_dump.
+struct DumpedShaderRecord {
+  uint32_t shader_hash = 0u;
+  std::string file_name;
+  // A game mod's replacement or a loaded live file existed for the hash when it was dumped.
+  bool replaced = false;
+};
+std::shared_mutex dumped_shader_records_mutex;
+std::vector<DumpedShaderRecord> dumped_shader_records;
+
+// Resource upgrade rules, [renodx-dev] UpgradeRule0..7 in ReShade.ini, applied as the game creates its resources (the
+// same create-time upgrade a mod's resource_upgrade_infos gets). A launch reads them once: ResourceInfo::upgrade_target
+// points into the applied list, so devkit_upgrade_rules only edits the ini, for the next launch.
+constexpr std::size_t MAX_UPGRADE_RULES = 8u;
+// A launch with rules that presented this many frames started cleanly; its crash-guard marker is removed.
+constexpr std::uint32_t UPGRADE_RULES_STABLE_PRESENTS = 600u;
+
+enum class UpgradeRulesLaunchState : std::uint8_t {
+  OFF,
+  APPLIED,
+  // A loaded RenoDX mod owns the shared resource upgrade handlers (and their per-device rule list).
+  MOD_OWNS_UPGRADES,
+  // The previous launch with rules did not present long enough: rules were switched off.
+  CRASH_GUARD,
+};
+
+// The ini's rules as devkit_upgrade_rules edits them.
+struct UpgradeRulesIniState {
+  std::shared_mutex mutex;
+  std::vector<std::string> rules;
+  bool enabled = false;
+};
+UpgradeRulesIniState upgrade_rules_ini;
+// Present saves upgrade_rules_ini, since ReShade's ini cache is flushed on that thread.
+std::atomic_bool upgrade_rules_save_requested = false;
+// Fixed when the Devkit loads.
+std::vector<renodx::utils::resource::ResourceUpgradeInfo> launch_upgrade_rules;
+std::vector<std::string> launch_upgrade_rule_texts;
+// Set at load; OnInitDevice lowers APPLIED to MOD_OWNS_UPGRADES when a mod took the upgrade handlers afterwards.
+std::atomic<UpgradeRulesLaunchState> upgrade_rules_launch_state = UpgradeRulesLaunchState::OFF;
+std::atomic_uint32_t upgrade_rules_presents = 0u;
+// Each applied rule's matching creations since the last swap chain creation or resize, copied on present.
+std::array<std::atomic_uint32_t, MAX_UPGRADE_RULES> launch_upgrade_counts = {};
+
+// One marker per executable: a launcher sharing this ReShade folder (and its rules) must not overwrite the game's.
+[[nodiscard]] std::filesystem::path GetUpgradeRulesLaunchMarkerPath() {
+  auto executable_path = std::wstring(32768, L'\0');
+  SetLastError(ERROR_SUCCESS);
+  const auto executable_path_size = GetModuleFileNameW(
+      nullptr,
+      executable_path.data(),
+      static_cast<DWORD>(executable_path.size()));
+  std::wstring executable_name = L"unknown";
+  if (executable_path_size > 0 && GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+    executable_path.resize(executable_path_size);
+    executable_name = std::filesystem::path(executable_path).filename().wstring();
+  }
+  return renodx::utils::path::GetOutputPath() / std::format(L"upgrade_rules_launch.{}.pending", executable_name);
+}
+
+// The format VIEW_UPGRADES_RGBA16F gives this format's views (typeless stays typeless), unknown when it has none.
+[[nodiscard]] reshade::api::format GetUpgradeRuleNewFormat(reshade::api::format old_format) {
+  const auto view_upgrade = renodx::utils::resource::VIEW_UPGRADES_RGBA16F.find(
+      {reshade::api::resource_usage::shader_resource, old_format});
+  if (view_upgrade == renodx::utils::resource::VIEW_UPGRADES_RGBA16F.end()) return reshade::api::format::unknown;
+  return view_upgrade->second;
+}
+
+// One rule is space-separated field=value pairs named after ResourceUpgradeInfo, all required so that no field falls
+// back to the struct's back-buffer or any-size defaults:
+// "old_format=r8g8b8a8_unorm new_format=r16g16b16a16_float width=1920 height=1080 depth=1 usage=0x... state=0x... index=-1".
+// state=0x0 matches any initial state; index counts matching creations from 0 (-1: every match).
+[[nodiscard]] std::optional<renodx::utils::resource::ResourceUpgradeInfo> ParseUpgradeRule(
+    std::string_view text, std::size_t slot, std::string* error) {
+  renodx::utils::resource::ResourceUpgradeInfo rule = {
+      .name = std::format("devkit_upgrade_rule_{}", slot).c_str(),
+  };
+  std::set<std::string_view> fields_seen;
+  for (const auto field_range : std::views::split(text, ' ')) {
+    const auto field = std::string_view(field_range.begin(), field_range.end());
+    if (field.empty()) continue;
+    const auto separator = field.find('=');
+    if (separator == std::string_view::npos) {
+      *error = std::format("'{}' is not field=value.", field);
+      return std::nullopt;
+    }
+    const auto key = field.substr(0, separator);
+    const auto value = field.substr(separator + 1);
+    if (!fields_seen.insert(key).second) {
+      *error = std::format("Field '{}' appears twice.", key);
+      return std::nullopt;
+    }
+    if (key == "old_format" || key == "new_format") {
+      auto format = reshade::api::format::unknown;
+      for (const auto& [usage_and_format, upgraded_format] : renodx::utils::resource::VIEW_UPGRADES_RGBA16F) {
+        const auto& [view_usage, view_format] = usage_and_format;
+        if (StreamToString(view_format) == value) {
+          format = view_format;
+          break;
+        }
+      }
+      if (format == reshade::api::format::unknown) {
+        *error = std::format("{} '{}' is not a format VIEW_UPGRADES_RGBA16F upgrades.", key, value);
+        return std::nullopt;
+      }
+      if (key == "old_format") {
+        rule.old_format = format;
+      } else {
+        rule.new_format = format;
+      }
+      continue;
+    }
+    const bool is_hex = value.starts_with("0x");
+    const auto digits = (is_hex ? value.substr(2) : value);
+    std::int64_t number = 0;
+    const auto [end, parse_error] = std::from_chars(digits.data(), digits.data() + digits.size(), number, is_hex ? 16 : 10);
+    if (parse_error != std::errc() || end != digits.data() + digits.size()) {
+      *error = std::format("{} '{}' is not a number.", key, value);
+      return std::nullopt;
+    }
+    if (key == "width" || key == "height" || key == "depth") {
+      if (number < 1 || number > std::numeric_limits<std::int16_t>::max()) {
+        *error = std::format("{} {} is out of range (1 to 32767).", key, number);
+        return std::nullopt;
+      }
+      auto* dimension = &rule.dimensions.width;
+      if (key == "height") {
+        dimension = &rule.dimensions.height;
+      } else if (key == "depth") {
+        dimension = &rule.dimensions.depth;
+      }
+      *dimension = static_cast<std::int16_t>(number);
+    } else if (key == "usage" || key == "state") {
+      if (number < 0 || number > std::numeric_limits<std::uint32_t>::max()) {
+        *error = std::format("{} {} is out of range.", key, value);
+        return std::nullopt;
+      }
+      const auto usage = static_cast<reshade::api::resource_usage>(static_cast<std::uint32_t>(number));
+      if (key == "usage") {
+        rule.usage = usage;
+      } else {
+        rule.state = usage;
+      }
+    } else if (key == "index") {
+      if (number < -1 || number > std::numeric_limits<std::int32_t>::max()) {
+        *error = std::format("index {} is out of range (-1 or more).", number);
+        return std::nullopt;
+      }
+      rule.index = static_cast<std::int32_t>(number);
+    } else {
+      *error = std::format("Unknown field '{}'.", key);
+      return std::nullopt;
+    }
+  }
+  for (const auto required : {"old_format", "new_format", "width", "height", "depth", "usage", "state", "index"}) {
+    if (!fields_seen.contains(required)) {
+      *error = std::format("Field '{}' is missing.", required);
+      return std::nullopt;
+    }
+  }
+  if (rule.usage == reshade::api::resource_usage::undefined) {
+    *error = "usage 0x0 would match any usage; a rule names the exact usage.";
+    return std::nullopt;
+  }
+  if (rule.new_format != GetUpgradeRuleNewFormat(rule.old_format) || rule.new_format == rule.old_format) {
+    *error = std::format(
+        "{} upgrades only to {}, and not to itself.",
+        StreamToString(rule.old_format),
+        StreamToString(GetUpgradeRuleNewFormat(rule.old_format)));
+    return std::nullopt;
+  }
+  return rule;
+}
+
 bool setting_live_reload = false;
 uint32_t setting_nav_item = 0;
 uint32_t setting_device_proxy_output_mode = 2;
@@ -1614,6 +2442,7 @@ void RenderTextureReplaceabilityCell(
       source_data,
       context.dest_subresource);
   if (source_slice_pitch == 0u) return false;
+  if (!renodx::utils::resource::IsReadableMemory(source_data.data, source_slice_pitch)) return false;
 
   const auto crc32 = renodx::utils::hash::ComputeCRC32(
       static_cast<const std::uint8_t*>(source_data.data),
@@ -1908,6 +2737,30 @@ renodx::utils::resource::ResourceUpgradeInfo devkit_texture_file_clone_target = 
     .name = "devkit_texture_file_clone_target",
 };
 
+renodx::utils::resource::ResourceUpgradeInfo devkit_exr_file_clone_target = {
+    .new_format = reshade::api::format::r16g16b16a16_float,
+    .use_resource_view_hot_swap = true,
+    .usage_set = static_cast<uint32_t>(reshade::api::resource_usage::shader_resource),
+    .view_upgrades = renodx::utils::resource::VIEW_UPGRADES_RGBA16F,
+    .use_resource_view_cloning_and_upgrade = true,
+    .name = "devkit_exr_file_clone_target",
+};
+
+[[nodiscard]] bool IsSupportedExrTargetFormat(reshade::api::format format) {
+  switch (format) {
+    case reshade::api::format::r16g16b16a16_typeless:
+    case reshade::api::format::r16g16b16a16_float:
+    case reshade::api::format::r32g32b32a32_typeless:
+    case reshade::api::format::r32g32b32a32_float:
+    case reshade::api::format::r11g11b10_float:
+    case reshade::api::format::r10g10b10a2_typeless:
+    case reshade::api::format::r10g10b10a2_unorm:
+      return true;
+    default:
+      return renodx::utils::resource::replace::IsSupportedPngFormat(format);
+  }
+}
+
 [[nodiscard]] renodx::utils::resource::ResourceInfo* TryGetTrackedResourceInfo(const reshade::api::resource& resource) {
   if (resource.handle == 0u) return nullptr;
 
@@ -1949,7 +2802,7 @@ renodx::utils::resource::ResourceUpgradeInfo devkit_texture_file_clone_target = 
       && info->clone_target != target) {
     return "Resource already uses a different clone target.";
   }
-  if (target == &devkit_texture_file_clone_target) {
+  if (target == &devkit_texture_file_clone_target || target == &devkit_exr_file_clone_target) {
     if (info->desc.type != reshade::api::resource_type::texture_2d
         && info->desc.type != reshade::api::resource_type::surface) {
       return "Only 2D textures are supported for file replacement.";
@@ -1965,6 +2818,12 @@ renodx::utils::resource::ResourceUpgradeInfo devkit_texture_file_clone_target = 
     }
     if (std::max<std::uint32_t>(info->desc.texture.levels, 1u) != 1u) {
       return "Only single-mip textures are supported for file replacement.";
+    }
+    if (target == &devkit_exr_file_clone_target) {
+      if (!IsSupportedExrTargetFormat(info->desc.texture.format)) {
+        return "Target texture format is not supported for EXR file replacement.";
+      }
+      return nullptr;
     }
     if (!renodx::utils::resource::replace::IsSupportedPngFormat(info->desc.texture.format)) {
       return "Only RGBA8/BGRA8 texture families are supported for file replacement.";
@@ -2321,6 +3180,26 @@ void PumpDeviceProxyOutputWindowMessages() {
   return ResolveRequiredDeviceProxyHwndRoute(data);
 }
 
+// With the Device Proxy presenting into the game's own window, ReShade still calls the system wglSwapBuffers after its
+// present event, and that GL present would cover the proxy output. Dropping only the call that targets the proxy's window
+// leaves the proxy's present intact. Installed lazily, and only when ReShade is loaded as opengl32.dll: other ReShade hook
+// styles patch the same export, and the detour would then sit above ReShade's present event.
+using WglSwapBuffersFunction = BOOL(WINAPI*)(HDC);
+WglSwapBuffersFunction original_wgl_swap_buffers = nullptr;
+std::atomic_bool wgl_swap_buffers_detour_attempted = false;
+
+BOOL WINAPI OnWglSwapBuffers(HDC hdc) {
+  if (renodx::utils::device_proxy::proxy_swap_chain != nullptr
+      && reinterpret_cast<uintptr_t>(WindowFromDC(hdc)) == renodx::utils::device_proxy::proxy_swapchain_last_hwnd.load()) {
+    return TRUE;
+  }
+  return original_wgl_swap_buffers(hdc);
+}
+
+std::vector<renodx::utils::detour::Export> wgl_swap_buffers_detours = {
+    {"wglSwapBuffers", &original_wgl_swap_buffers, &OnWglSwapBuffers},
+};
+
 [[nodiscard]] bool PrepareDeviceProxyActivation(DeviceData* data) {
   const auto route = ResolveRequiredDeviceProxyHwndRoute(data);
   renodx::utils::device_proxy::SetSameHwndNonFlipBootstrap(route == DeviceProxyHwndRoute::SAME_HWND);
@@ -2338,6 +3217,21 @@ void PumpDeviceProxyOutputWindowMessages() {
   } else {
     DestroyDeviceProxyOutputWindow();
     renodx::utils::device_proxy::local_proxy_swapchain_hwnd_override = 0u;
+
+    if (data != nullptr && data->device != nullptr && data->device->get_api() == reshade::api::device_api::opengl
+        && !wgl_swap_buffers_detour_attempted.exchange(true)) {
+      std::array<wchar_t, MAX_PATH> reshade_path = {};
+      GetModuleFileNameW(reshade::internal::get_reshade_module_handle(), reshade_path.data(), static_cast<DWORD>(reshade_path.size()));
+      std::array<wchar_t, MAX_PATH> system_directory = {};
+      GetSystemDirectoryW(system_directory.data(), static_cast<UINT>(system_directory.size()));
+      HMODULE system_opengl = GetModuleHandleW((std::wstring(system_directory.data()) + L"\\opengl32.dll").c_str());
+      if (_wcsicmp(std::filesystem::path(reshade_path.data()).filename().c_str(), L"opengl32.dll") != 0 || system_opengl == nullptr
+          || !renodx::utils::detour::Install(system_opengl, wgl_swap_buffers_detours).Complete()) {
+        reshade::log::message(
+            reshade::log::level::warning,
+            "devkit: wglSwapBuffers detour not installed (ReShade is not opengl32.dll or the hook failed), the game keeps presenting its GL frame");
+      }
+    }
   }
 
   g_device_proxy_active_hwnd_route = route;
@@ -2397,15 +3291,18 @@ std::vector<DeviceData*> device_data_list;
       .device_handle = FormatPointer(device),
       .api = StreamToString(device->get_api()),
       .is_d3d9_ex = device_data->is_d3d9_ex,
+      .is_d3d9_pure_device = device_data->is_d3d9_pure_device,
+      .is_display_proxy = device_data->is_display_proxy,
       .tracked_shaders = device_data->shader_details.size(),
       .captured_draws = device_data->draw_details_list.size(),
       .live_pipelines = device_data->live_pipelines.size(),
-      .swapchains = device_data->swapchain_descs.size(),
+      .swapchains = device_data->swapchain_descs.size() + device_data->display_proxy_back_buffer_views.size(),
       .snapshot_rows = device_data->snapshot_rows.size(),
       .snapshot_rows_valid = device_data->snapshot_rows_valid,
       .resource_usage_entries = device_data->resource_usage_by_handle.size(),
       .snapshot_queued = snapshot_queued_device == device,
-      .snapshot_active = snapshot_device == device,
+      // A snapshot is still being finished until it completes (a Vulkan one after its constant buffer readback).
+      .snapshot_active = (snapshot_device == device || device_data->completed_snapshot_id < device_data->snapshot_id),
   };
 
   if (device_data->primary_swapchain_desc.has_value()) {
@@ -2413,6 +3310,19 @@ std::vector<DeviceData*> device_data_list;
         *device_data->primary_swapchain_desc,
         device_data->primary_swapchain_is_flip,
         device_data->primary_swapchain_hwnd);
+  }
+
+  for (const auto& [swapchain, back_buffer_views] : device_data->display_proxy_back_buffer_views) {
+    (void)swapchain;
+    for (const auto& back_buffer_view : back_buffer_views) {
+      summary.back_buffer_views.push_back(devkit_device_summary::BackBufferViewSummary{
+          .resource_view_handle = FormatHandle(back_buffer_view.view.handle),
+          .resource_handle = FormatHandle(back_buffer_view.back_buffer.handle),
+          .width = back_buffer_view.back_buffer_desc.texture.width,
+          .height = back_buffer_view.back_buffer_desc.texture.height,
+          .format = StreamToString(back_buffer_view.back_buffer_desc.texture.format),
+      });
+    }
   }
 
   return summary;
@@ -2579,7 +3489,8 @@ std::vector<DeviceData*> device_data_list;
 [[nodiscard]] devkit_draw_summary::DrawSummary BuildDrawSummary(
     size_t draw_index,
     const DrawDetails& draw_details,
-    bool include_details) {
+    bool include_details,
+    bool include_constant_values) {
   std::set<uint32_t> shader_hashes;
   for (const auto& pipeline_bind : draw_details.pipeline_binds) {
     shader_hashes.insert(pipeline_bind.shader_hashes.begin(), pipeline_bind.shader_hashes.end());
@@ -2644,13 +3555,46 @@ std::vector<DeviceData*> device_data_list;
     });
   }
 
+  const auto to_floats = [](std::span<const uint32_t> words) {
+    std::vector<float> floats;
+    floats.reserve(words.size());
+    for (const auto word : words) {
+      floats.push_back(std::bit_cast<float>(word));
+    }
+    return floats;
+  };
+
+  // Names from a shader's reflection (the active shader's, or the D3D9 vertex shader's) for the words
+  // [first_word, first_word + word_count) of one register set, register and space; std::nullopt when it was not parsed.
+  const auto name_values = [](
+                               const std::shared_ptr<const std::vector<ConstantVariable>>& variables,
+                               const ConstantVariableSource& source,
+                               uint64_t first_word,
+                               size_t word_count) -> std::optional<std::vector<devkit_draw_summary::ValueNameSummary>> {
+    if (variables == nullptr) return std::nullopt;
+    std::vector<devkit_draw_summary::ValueNameSummary> value_names;
+    for (const auto& variable : *variables) {
+      if (variable.register_set != source.register_set || variable.slot != source.slot || variable.space != source.space) {
+        continue;
+      }
+      if (variable.first_word < first_word || variable.first_word >= first_word + word_count) continue;
+      const auto index = static_cast<uint32_t>(variable.first_word - first_word);
+      value_names.push_back(devkit_draw_summary::ValueNameSummary{
+          .name = variable.name,
+          .index = index,
+          .count = std::min(variable.word_count, static_cast<uint32_t>(word_count - index)),
+      });
+    }
+    return value_names;
+  };
+
   std::vector<devkit_draw_summary::ConstantBufferSummary> constant_buffers = {};
   constant_buffers.reserve(draw_details.constants.size());
   for (const auto& [slot_space, buffer_range] : draw_details.constants) {
     const auto slot = slot_space.first;
     const auto space = slot_space.second;
     if (buffer_range.buffer.handle == 0u) continue;
-    constant_buffers.push_back(devkit_draw_summary::ConstantBufferSummary{
+    auto& constant_buffer = constant_buffers.emplace_back(devkit_draw_summary::ConstantBufferSummary{
         .slot = slot,
         .space = space,
         .buffer_handle = FormatHandle(buffer_range.buffer.handle),
@@ -2660,6 +3604,117 @@ std::vector<DeviceData*> device_data_list;
         .used_by_active_shader =
             IsResourceBindUsedByShader(draw_details.resource_binds, ResourceBind::BindType::CBV, slot, space),
     });
+    if (!include_constant_values) continue;
+    const auto captured_bytes = draw_details.constant_buffer_bytes.find(slot_space);
+    const auto values_source = draw_details.constant_buffer_values_source;
+    if (values_source == DrawDetails::ConstantBufferValuesSource::UNSUPPORTED_API) {
+      constant_buffer.values_source = "unsupported_api";
+    } else if (captured_bytes == draw_details.constant_buffer_bytes.end()) {
+      constant_buffer.values_source = "not_read_by_shader";
+    } else if (!captured_bytes->second.has_value()) {
+      switch (values_source) {
+        case DrawDetails::ConstantBufferValuesSource::CPU_MAPPED:
+          constant_buffer.values_source = "not_cpu_readable";
+          break;
+        case DrawDetails::ConstantBufferValuesSource::GPU_COPY:
+          constant_buffer.values_source = "not_copied";
+          break;
+        default:
+          constant_buffer.values_source = "untracked";
+          break;
+      }
+    } else {
+      const auto& bytes = captured_bytes->second.value();
+      std::vector<uint32_t> words(bytes.size() / sizeof(uint32_t));
+      std::memcpy(words.data(), bytes.data(), words.size() * sizeof(uint32_t));
+      switch (values_source) {
+        case DrawDetails::ConstantBufferValuesSource::CPU_MAPPED:
+          constant_buffer.values_source = "cpu_mapped";
+          break;
+        case DrawDetails::ConstantBufferValuesSource::GPU_COPY:
+          constant_buffer.values_source = "gpu_copy";
+          break;
+        default:
+          constant_buffer.values_source = "cpu_cache";
+          break;
+      }
+      constant_buffer.values_truncated = bytes.size() == MAX_CAPTURED_CONSTANT_BUFFER_BYTES
+                                         && buffer_range.size > MAX_CAPTURED_CONSTANT_BUFFER_BYTES;
+      constant_buffer.float_values = to_floats(words);
+      // The captured words start at the bound offset, where the cbuffer's offset 0 is.
+      constant_buffer.value_names = name_values(
+          draw_details.constant_variables,
+          {.register_set = ConstantVariable::RegisterSet::CONSTANT_BUFFER, .slot = slot, .space = space},
+          0u,
+          words.size());
+      constant_buffer.uint_values = std::move(words);
+    }
+  }
+
+  if (include_constant_values) {
+    std::vector<devkit_draw_summary::PushConstantSummary> push_constants = {};
+    push_constants.reserve(draw_details.push_constants.size());
+    for (const auto& [push_constant_key, pushed] : draw_details.push_constants) {
+      const auto& [layout_handle, layout_param, stages, gl_program] = push_constant_key;
+      std::optional<std::vector<devkit_draw_summary::ValueNameSummary>> value_names = std::nullopt;
+      std::vector<devkit_draw_summary::ValueWordsSummary> names_without_values;
+      if (pushed.named_by.has_value()) {
+        const auto& source = pushed.named_by.value();
+        const auto& variables = (stages == reshade::api::shader_stage::vertex ? draw_details.vertex_constant_variables
+                                                                              : draw_details.constant_variables);
+        value_names = name_values(variables, source, pushed.first_written, pushed.values.size());
+        // Variables of the same register set with no word in the captured span: no recorded call set them, so only their
+        // name and absolute word can be listed. Past the capture cap the game may have set them, so they are left out.
+        if (variables != nullptr) {
+          const uint64_t captured_end = static_cast<uint64_t>(pushed.first_written) + pushed.values.size();
+          for (const auto& variable : *variables) {
+            if (variable.register_set != source.register_set || variable.slot != source.slot
+                || variable.space != source.space) {
+              continue;
+            }
+            const uint64_t variable_end = (variable.word_count == UINT32_MAX
+                                               ? UINT64_MAX
+                                               : static_cast<uint64_t>(variable.first_word) + variable.word_count);
+            const bool overlaps_capture = variable.first_word < captured_end && variable_end > pushed.first_written;
+            if (overlaps_capture) continue;
+            if (pushed.values_truncated && variable.first_word >= captured_end) continue;
+            names_without_values.push_back(devkit_draw_summary::ValueWordsSummary{
+                .name = variable.name,
+                .word = variable.first_word,
+                .count = (variable.word_count == UINT32_MAX
+                              ? std::nullopt
+                              : std::optional<uint32_t>(variable.word_count)),
+            });
+          }
+        }
+      }
+      // Words inside the captured span that no push wrote read 0; list them so such a 0 is not taken for a written one.
+      std::vector<devkit_draw_summary::ValueRangeSummary> unwritten_ranges;
+      for (uint32_t index = 0u; index < pushed.written.size(); ++index) {
+        if (pushed.written[index]) continue;
+        if (!unwritten_ranges.empty()
+            && unwritten_ranges.back().index + unwritten_ranges.back().count == index) {
+          ++unwritten_ranges.back().count;
+        } else {
+          unwritten_ranges.push_back({.index = index, .count = 1u});
+        }
+      }
+      push_constants.push_back(devkit_draw_summary::PushConstantSummary{
+          .layout_handle = FormatHandle(layout_handle),
+          .layout_param = layout_param,
+          .stages = StreamToString(stages),
+          .first_value = pushed.first_written,
+          .float_values = to_floats(pushed.values),
+          .uint_values = pushed.values,
+          .value_names = std::move(value_names),
+          .gl_program = (gl_program == 0u ? std::nullopt : std::optional<std::uint32_t>(gl_program)),
+          .values_truncated = pushed.values_truncated,
+          .unwritten_ranges = std::move(unwritten_ranges),
+          .names_without_values = std::move(names_without_values),
+          .values_source = (pushed.read_from_device ? std::optional<std::string>("device") : std::nullopt),
+      });
+    }
+    draw_summary.push_constants = std::move(push_constants);
   }
 
   std::vector<devkit_draw_summary::RenderTargetSummary> render_targets = {};
@@ -2766,11 +3821,241 @@ std::vector<DeviceData*> device_data_list;
     };
   }
 
+  if (draw_details.d3d9_fixed_function.has_value()) {
+    const auto op_name = [](DWORD op) -> std::string {
+      switch (op) {
+        case D3DTOP_DISABLE:                   return "disable";
+        case D3DTOP_SELECTARG1:                return "select_arg1";
+        case D3DTOP_SELECTARG2:                return "select_arg2";
+        case D3DTOP_MODULATE:                  return "modulate";
+        case D3DTOP_MODULATE2X:                return "modulate2x";
+        case D3DTOP_MODULATE4X:                return "modulate4x";
+        case D3DTOP_ADD:                       return "add";
+        case D3DTOP_ADDSIGNED:                 return "add_signed";
+        case D3DTOP_ADDSIGNED2X:               return "add_signed2x";
+        case D3DTOP_SUBTRACT:                  return "subtract";
+        case D3DTOP_ADDSMOOTH:                 return "add_smooth";
+        case D3DTOP_BLENDDIFFUSEALPHA:         return "blend_diffuse_alpha";
+        case D3DTOP_BLENDTEXTUREALPHA:         return "blend_texture_alpha";
+        case D3DTOP_BLENDFACTORALPHA:          return "blend_factor_alpha";
+        case D3DTOP_BLENDTEXTUREALPHAPM:       return "blend_texture_alpha_pm";
+        case D3DTOP_BLENDCURRENTALPHA:         return "blend_current_alpha";
+        case D3DTOP_PREMODULATE:               return "premodulate";
+        case D3DTOP_MODULATEALPHA_ADDCOLOR:    return "modulate_alpha_add_color";
+        case D3DTOP_MODULATECOLOR_ADDALPHA:    return "modulate_color_add_alpha";
+        case D3DTOP_MODULATEINVALPHA_ADDCOLOR: return "modulate_inv_alpha_add_color";
+        case D3DTOP_MODULATEINVCOLOR_ADDALPHA: return "modulate_inv_color_add_alpha";
+        case D3DTOP_BUMPENVMAP:                return "bump_env_map";
+        case D3DTOP_BUMPENVMAPLUMINANCE:       return "bump_env_map_luminance";
+        case D3DTOP_DOTPRODUCT3:               return "dot_product3";
+        case D3DTOP_MULTIPLYADD:               return "multiply_add";
+        case D3DTOP_LERP:                      return "lerp";
+        default:                               return std::format("unknown_{}", op);
+      }
+    };
+    const auto argument = [](DWORD value) {
+      std::string source;
+      switch (value & D3DTA_SELECTMASK) {
+        case D3DTA_DIFFUSE:  source = "diffuse"; break;
+        case D3DTA_CURRENT:  source = "current"; break;
+        case D3DTA_TEXTURE:  source = "texture"; break;
+        case D3DTA_TFACTOR:  source = "texture_factor"; break;
+        case D3DTA_SPECULAR: source = "specular"; break;
+        case D3DTA_TEMP:     source = "temp"; break;
+        case D3DTA_CONSTANT: source = "constant"; break;
+        default:             source = std::format("unknown_{}", value & D3DTA_SELECTMASK); break;
+      }
+      return devkit_draw_summary::TextureStageArgumentSummary{
+          .source = std::move(source),
+          .complement = (value & D3DTA_COMPLEMENT) != 0u,
+          .alpha_replicate = (value & D3DTA_ALPHAREPLICATE) != 0u,
+      };
+    };
+    // ARG0 is an operand only of the three-operand ops; RESULTARG is listed only when it is not the default CURRENT.
+    const auto uses_arg0 = [](DWORD op) { return op == D3DTOP_MULTIPLYADD || op == D3DTOP_LERP; };
+    const auto& fixed_function = draw_details.d3d9_fixed_function.value();
+    std::vector<devkit_draw_summary::TextureStageSummary> stages;
+    stages.reserve(fixed_function.stages.size());
+    for (const auto& stage : fixed_function.stages) {
+      stages.push_back(devkit_draw_summary::TextureStageSummary{
+          .stage = stage.stage,
+          .color_op = op_name(stage.color_op),
+          .color_arg0 = (uses_arg0(stage.color_op) ? std::optional(argument(stage.color_arg0)) : std::nullopt),
+          .color_arg1 = argument(stage.color_arg1),
+          .color_arg2 = argument(stage.color_arg2),
+          .alpha_op = op_name(stage.alpha_op),
+          .alpha_arg0 = (uses_arg0(stage.alpha_op) ? std::optional(argument(stage.alpha_arg0)) : std::nullopt),
+          .alpha_arg1 = argument(stage.alpha_arg1),
+          .alpha_arg2 = argument(stage.alpha_arg2),
+          .result_arg = (stage.result_arg == D3DTA_CURRENT ? std::nullopt : std::optional(argument(stage.result_arg))),
+      });
+      if (std::ranges::any_of(
+              std::array{stage.color_arg0, stage.color_arg1, stage.color_arg2, stage.alpha_arg0, stage.alpha_arg1, stage.alpha_arg2},
+              [](DWORD arg) { return (arg & D3DTA_SELECTMASK) == D3DTA_CONSTANT; })) {
+        stages.back().constant_hex = std::format("0x{:08X}", static_cast<uint32_t>(stage.constant));
+      }
+      if (stage.color_op == D3DTOP_BUMPENVMAPLUMINANCE || stage.alpha_op == D3DTOP_BUMPENVMAPLUMINANCE) {
+        stages.back().bump_luminance_scale = stage.bump_luminance_scale;
+        stages.back().bump_luminance_offset = stage.bump_luminance_offset;
+      }
+    }
+    // D3DRS_TEXTUREFACTOR is a D3DCOLOR (ARGB, 8 bits per channel).
+    draw_summary.fixed_function = devkit_draw_summary::FixedFunctionSummary{
+        .stages = std::move(stages),
+        .texture_factor_hex = std::format("0x{:08X}", static_cast<uint32_t>(fixed_function.texture_factor)),
+        .texture_factor = {
+            static_cast<float>((fixed_function.texture_factor >> 16u) & 0xFFu) / 255.f,
+            static_cast<float>((fixed_function.texture_factor >> 8u) & 0xFFu) / 255.f,
+            static_cast<float>(fixed_function.texture_factor & 0xFFu) / 255.f,
+            static_cast<float>((fixed_function.texture_factor >> 24u) & 0xFFu) / 255.f,
+        },
+        .specular_enable = fixed_function.specular_enable,
+        .device_pixel_shader_bound = fixed_function.device_pixel_shader_bound,
+    };
+  }
+
+  if (draw_details.d3d9_state.has_value()) {
+    const auto& state = draw_details.d3d9_state.value();
+    const auto filter_name = [](DWORD filter) -> std::string {
+      switch (filter) {
+        case D3DTEXF_NONE:            return "none";
+        case D3DTEXF_POINT:           return "point";
+        case D3DTEXF_LINEAR:          return "linear";
+        case D3DTEXF_ANISOTROPIC:     return "anisotropic";
+        case D3DTEXF_PYRAMIDALQUAD:   return "pyramidal_quad";
+        case D3DTEXF_GAUSSIANQUAD:    return "gaussian_quad";
+        case D3DTEXF_CONVOLUTIONMONO: return "convolution_mono";
+        default:                      return std::format("unknown_{}", filter);
+      }
+    };
+    devkit_draw_summary::D3D9StateSummary state_summary = {
+        .fvf_hex = (state.fvf == 0u ? std::nullopt : std::optional(std::format("0x{:X}", static_cast<uint32_t>(state.fvf)))),
+    };
+    for (const auto& element : state.vertex_elements) {
+      std::string type;
+      switch (element.Type) {
+        case D3DDECLTYPE_FLOAT1:    type = "float1"; break;
+        case D3DDECLTYPE_FLOAT2:    type = "float2"; break;
+        case D3DDECLTYPE_FLOAT3:    type = "float3"; break;
+        case D3DDECLTYPE_FLOAT4:    type = "float4"; break;
+        case D3DDECLTYPE_D3DCOLOR:  type = "d3dcolor"; break;
+        case D3DDECLTYPE_UBYTE4:    type = "ubyte4"; break;
+        case D3DDECLTYPE_SHORT2:    type = "short2"; break;
+        case D3DDECLTYPE_SHORT4:    type = "short4"; break;
+        case D3DDECLTYPE_UBYTE4N:   type = "ubyte4n"; break;
+        case D3DDECLTYPE_SHORT2N:   type = "short2n"; break;
+        case D3DDECLTYPE_SHORT4N:   type = "short4n"; break;
+        case D3DDECLTYPE_USHORT2N:  type = "ushort2n"; break;
+        case D3DDECLTYPE_USHORT4N:  type = "ushort4n"; break;
+        case D3DDECLTYPE_UDEC3:     type = "udec3"; break;
+        case D3DDECLTYPE_DEC3N:     type = "dec3n"; break;
+        case D3DDECLTYPE_FLOAT16_2: type = "float16_2"; break;
+        case D3DDECLTYPE_FLOAT16_4: type = "float16_4"; break;
+        case D3DDECLTYPE_UNUSED:    type = "unused"; break;
+        default:                    type = std::format("unknown_{}", element.Type); break;
+      }
+      std::string usage;
+      switch (element.Usage) {
+        case D3DDECLUSAGE_POSITION:     usage = "position"; break;
+        case D3DDECLUSAGE_BLENDWEIGHT:  usage = "blend_weight"; break;
+        case D3DDECLUSAGE_BLENDINDICES: usage = "blend_indices"; break;
+        case D3DDECLUSAGE_NORMAL:       usage = "normal"; break;
+        case D3DDECLUSAGE_PSIZE:        usage = "psize"; break;
+        case D3DDECLUSAGE_TEXCOORD:     usage = "texcoord"; break;
+        case D3DDECLUSAGE_TANGENT:      usage = "tangent"; break;
+        case D3DDECLUSAGE_BINORMAL:     usage = "binormal"; break;
+        case D3DDECLUSAGE_TESSFACTOR:   usage = "tess_factor"; break;
+        case D3DDECLUSAGE_POSITIONT:    usage = "positiont"; break;
+        case D3DDECLUSAGE_COLOR:        usage = "color"; break;
+        case D3DDECLUSAGE_FOG:          usage = "fog"; break;
+        case D3DDECLUSAGE_DEPTH:        usage = "depth"; break;
+        case D3DDECLUSAGE_SAMPLE:       usage = "sample"; break;
+        default:                        usage = std::format("unknown_{}", element.Usage); break;
+      }
+      state_summary.vertex_elements.push_back(devkit_draw_summary::D3D9VertexElementSummary{
+          .stream = element.Stream,
+          .offset = element.Offset,
+          .type = std::move(type),
+          .method = element.Method,
+          .usage = std::move(usage),
+          .usage_index = element.UsageIndex,
+      });
+    }
+    if (state.alpha_test.has_value()) {
+      const auto [alpha_function, alpha_reference] = state.alpha_test.value();
+      // D3DCMPFUNC 1-8: never, less, equal, less_equal, greater, not_equal, greater_equal, always.
+      constexpr std::array<const char*, 8> COMPARISON_NAMES = {
+          "never", "less", "equal", "less_equal", "greater", "not_equal", "greater_equal", "always"};
+      state_summary.alpha_test = devkit_draw_summary::D3D9AlphaTestSummary{
+          .function = (alpha_function >= D3DCMP_NEVER && alpha_function <= D3DCMP_ALWAYS
+                           ? std::string(COMPARISON_NAMES[alpha_function - D3DCMP_NEVER])
+                           : std::format("unknown_{}", alpha_function)),
+          .reference = static_cast<uint32_t>(alpha_reference),
+      };
+    }
+    for (const auto& index : state.texture_coordinate_indexes) {
+      // The low word is the texture coordinate set; the high word a D3DTSS_TCI_* generation mode.
+      state_summary.texture_coordinate_indexes.push_back(devkit_draw_summary::D3D9TextureCoordinateIndexSummary{
+          .stage = index.stage,
+          .coordinate_set = static_cast<uint32_t>(index.value & 0xFFFFu),
+          .generation_hex = ((index.value & 0xFFFF0000u) == 0u
+                                 ? std::nullopt
+                                 : std::optional(std::format("0x{:X}", static_cast<uint32_t>(index.value & 0xFFFF0000u)))),
+      });
+    }
+    for (const auto& transform : state.texture_transforms) {
+      // D3DTTFF_COUNT1..4 in the low byte; D3DTTFF_PROJECTED divides by the last coordinate.
+      devkit_draw_summary::D3D9TextureTransformSummary transform_summary = {
+          .stage = transform.stage,
+          .flags_hex = std::format("0x{:X}", static_cast<uint32_t>(transform.flags)),
+          .count = static_cast<uint32_t>(transform.flags & 0xFFu),
+          .projected = (transform.flags & D3DTTFF_PROJECTED) != 0u,
+      };
+      if (transform.matrix.has_value()) {
+        transform_summary.matrix = std::bit_cast<std::array<float, 16>>(transform.matrix.value());
+      }
+      state_summary.texture_transforms.push_back(std::move(transform_summary));
+    }
+    for (const auto& bump_environment : state.bump_environments) {
+      std::string address_u;
+      switch (bump_environment.address_u) {
+        case D3DTADDRESS_WRAP:       address_u = "wrap"; break;
+        case D3DTADDRESS_MIRROR:     address_u = "mirror"; break;
+        case D3DTADDRESS_CLAMP:      address_u = "clamp"; break;
+        case D3DTADDRESS_BORDER:     address_u = "border"; break;
+        case D3DTADDRESS_MIRRORONCE: address_u = "mirror_once"; break;
+        default:                     address_u = std::format("unknown_{}", bump_environment.address_u); break;
+      }
+      state_summary.bump_environments.push_back(devkit_draw_summary::D3D9BumpEnvironmentSummary{
+          .stage = bump_environment.stage,
+          .matrix = bump_environment.matrix,
+          .address_u = std::move(address_u),
+      });
+    }
+    for (const auto& filter : state.sampler_filters) {
+      state_summary.sampler_filters.push_back(devkit_draw_summary::D3D9SamplerFilterSummary{
+          .sampler = filter.sampler,
+          .mag_filter = filter_name(filter.mag_filter),
+          .min_filter = filter_name(filter.min_filter),
+          .srgb_texture = filter.srgb_texture,
+      });
+    }
+    state_summary.srgb_write_enable = state.srgb_write_enable;
+    // Left out when every value is the default; srgbWriteEnable is reported whenever it was read, including false.
+    if (state_summary.fvf_hex.has_value() || !state_summary.vertex_elements.empty() || state_summary.alpha_test.has_value()
+        || state_summary.srgb_write_enable.has_value()
+        || !state_summary.texture_coordinate_indexes.empty() || !state_summary.texture_transforms.empty()
+        || !state_summary.bump_environments.empty() || !state_summary.sampler_filters.empty()) {
+      draw_summary.d3d9_state = std::move(state_summary);
+    }
+  }
+
   return draw_summary;
 }
 
-[[nodiscard]] auto BuildResolveDeviceIndexCallback() {
-  return [](const json& arguments) -> uint32_t {
+// Only the measuring tools accept the Display Proxy's device.
+[[nodiscard]] auto BuildResolveDeviceIndexCallback(bool accepts_display_proxy) {
+  return [accepts_display_proxy](const json& arguments) -> uint32_t {
     std::shared_lock list_lock(device_data_list_mutex);
     const auto device_count = device_data_list.size();
     const auto selected_index = device_count == 0u
@@ -2778,7 +4063,13 @@ std::vector<DeviceData*> device_data_list;
                                     : std::min<uint32_t>(
                                           device_data_index.load(std::memory_order_relaxed),
                                           static_cast<uint32_t>(device_count - 1u));
-    return devkit_device_selection::ResolveRequestedDeviceIndex(arguments, device_count, selected_index);
+    const auto device_index = devkit_device_selection::ResolveRequestedDeviceIndex(arguments, device_count, selected_index);
+    if (!accepts_display_proxy && device_data_list[device_index]->is_display_proxy) {
+      throw std::runtime_error(std::format(
+          "Device #{} is the Display Proxy's device, which only the read-back tools (devkit_analyze_resource, devkit_watch_region, devkit_dump_resource_with_hash, devkit_diff_resources) accept.",
+          device_index));
+    }
+    return device_index;
   };
 }
 
@@ -2792,8 +4083,82 @@ std::vector<DeviceData*> device_data_list;
   auto* device_data = device_data_list[device_index];
 
   std::unique_lock device_lock(device_data->mutex);
-  device_data->pending_resource_analysis_requests.push_back(request);
+  if (request->at_frame_end) {
+    device_data->pending_frame_end_resource_analysis_requests.push_back(request);
+  } else {
+    device_data->pending_resource_analysis_requests.push_back(request);
+  }
   return true;
+}
+
+void DeactivateShader(reshade::api::device* device, uint32_t shader_hash) {
+  renodx::utils::shader::RemoveRuntimeReplacements(device, {shader_hash});
+}
+
+void ActivateShader(reshade::api::device* device, uint32_t shader_hash, std::span<const uint8_t> shader_data) {
+  renodx::utils::shader::AddRuntimeReplacement(device, shader_hash, shader_data);
+}
+
+// Makes the shader draw from the given source from its next bind and records the choice. Returns why a source this
+// shader does not have is refused. The caller holds the device data's mutex.
+[[nodiscard]] std::optional<std::string> SetShaderSource(
+    reshade::api::device* device,
+    ShaderDetails* details,
+    ShaderDetails::ShaderSource source) {
+  if (source == ShaderDetails::ShaderSource::ADDON_SHADER && details->addon_shader.empty()) {
+    return "No add-on replaces this shader, or the Devkit has not seen the add-on's replacements on this device yet.";
+  }
+  if (source == ShaderDetails::ShaderSource::DISK_SHADER && !details->HasCompiledDiskShader()) {
+    return "No live shader file for this shader compiled; load one with devkit_load_live_shaders first.";
+  }
+
+  DeactivateShader(device, details->shader_hash);
+  switch (source) {
+    case ShaderDetails::ShaderSource::ADDON_SHADER:
+      ActivateShader(device, details->shader_hash, details->addon_shader);
+      break;
+    case ShaderDetails::ShaderSource::DISK_SHADER:
+      ActivateShader(device, details->shader_hash, details->disk_shader->GetCompilationData());
+      break;
+    case ShaderDetails::ShaderSource::ORIGINAL_SHADER:
+      // No-op: DeactivateShader above already restored the original.
+      break;
+  }
+  details->shader_source = source;
+  return std::nullopt;
+}
+
+[[nodiscard]] devkit_resource_analysis::ProcessingContext BuildResourceAnalysisProcessingContext() {
+  return devkit_resource_analysis::ProcessingContext{
+      .format_handle = [](uint64_t value) { return FormatHandle(value); },
+      .format_format = [](reshade::api::format format) { return StreamToString(format); },
+      .build_resource_view_summary = [](reshade::api::resource_view resource_view, reshade::api::device* device) { return BuildResourceViewSummary(GetResourceViewDetails(resource_view, device)); },
+      .set_shader_source = [](reshade::api::device* device, uint32_t shader_hash, std::string_view source_name, bool restoring) {
+        auto* data = renodx::utils::data::Get<DeviceData>(device);
+        if (data == nullptr || data->is_display_proxy) {
+          throw std::runtime_error("Shader A/B needs the game's device, not the Display Proxy's.");
+        }
+        // Live Reload loads changed files at every present and would switch the shader in the middle of the A/B. A
+        // restore is never refused, so the shader cannot stay on one side.
+        if (setting_live_reload && !restoring) {
+          throw std::runtime_error("Turn the Devkit's Live Reload setting off for a shader A/B.");
+        }
+        const auto source = ShaderDetails::ParseShaderSourceMcpName(source_name);
+        if (!source.has_value()) {
+          throw std::runtime_error("The shader source must be 'original', 'addon' or 'file'.");
+        }
+        std::unique_lock device_lock(data->mutex);
+        const auto shader_details = data->shader_details.find(shader_hash);
+        if (shader_details == data->shader_details.end()) {
+          throw std::runtime_error(std::format("Shader {} has not been seen on this device.", FormatShaderHash(shader_hash)));
+        }
+        const std::string previous_source = ShaderDetails::SHADER_SOURCE_MCP_NAMES[static_cast<int>(shader_details->second.shader_source)];
+        if (const auto error = SetShaderSource(device, &shader_details->second, source.value()); error.has_value()) {
+          throw std::runtime_error(error.value());
+        }
+        return previous_source;
+      },
+  };
 }
 
 void CancelPendingResourceAnalysisRequest(
@@ -2807,6 +4172,53 @@ void CancelPendingResourceAnalysisRequest(
 
   std::unique_lock device_lock(device_data->mutex);
   std::erase(device_data->pending_resource_analysis_requests, request);
+  std::erase(device_data->pending_frame_end_resource_analysis_requests, request);
+}
+
+[[nodiscard]] bool EnqueuePendingWatchRegionRequest(
+    uint32_t device_index,
+    const std::shared_ptr<devkit_watch_region::Request>& request) {
+  std::shared_lock list_lock(device_data_list_mutex);
+  if (device_index >= device_data_list.size()) {
+    return false;
+  }
+  auto* device_data = device_data_list[device_index];
+
+  const devkit_watch_region::WatcherLock watcher_lock(&device_data->watch_region_watcher, "EnqueuePendingWatchRegionRequest");
+  device_data->watch_region_watcher.pending_requests.push_back(request);
+  return true;
+}
+
+void CancelPendingWatchRegionRequest(
+    uint32_t device_index,
+    const std::shared_ptr<devkit_watch_region::Request>& request) {
+  std::shared_lock list_lock(device_data_list_mutex);
+  if (device_index >= device_data_list.size()) {
+    return;
+  }
+  auto* device_data = device_data_list[device_index];
+  devkit_watch_region::CancelRequest(&device_data->watch_region_watcher, request);
+}
+
+[[nodiscard]] std::optional<std::string> EnqueueGpuTimingRequest(
+    uint32_t device_index,
+    const std::shared_ptr<devkit_gpu_timing::Request>& request) {
+  std::shared_lock list_lock(device_data_list_mutex);
+  if (device_index >= device_data_list.size()) {
+    return std::format("No device #{}.", device_index);
+  }
+  auto* device_data = device_data_list[device_index];
+  return devkit_gpu_timing::Start(&device_data->gpu_timing_timer, device_data->device, request);
+}
+
+void CancelGpuTimingRequest(
+    uint32_t device_index,
+    const std::shared_ptr<devkit_gpu_timing::Request>& request) {
+  std::shared_lock list_lock(device_data_list_mutex);
+  if (device_index >= device_data_list.size()) {
+    return;
+  }
+  devkit_gpu_timing::Cancel(&device_data_list[device_index]->gpu_timing_timer, request);
 }
 
 [[nodiscard]] bool EnqueuePendingLiveShaderRequest(
@@ -2974,13 +4386,7 @@ void CancelPendingLiveShaderRequest(
           .text = std::get<std::string>(decompilation),
       };
     }
-    if (std::holds_alternative<std::exception>(decompilation)) {
-      return devkit_shader_inspection::TextSection{
-          .available = false,
-          .error = std::get<std::exception>(decompilation).what(),
-      };
-    }
-
+    // A cached failure is tried again: its cause (no tools path set, a missing decompiler DLL) may be fixed by now.
     shader_data = iterator->second.shader_data;
   }
 
@@ -3011,10 +4417,10 @@ void CancelPendingLiveShaderRequest(
   if (shader_details->shader_data.empty() && !shader_data.empty()) {
     shader_details->shader_data = shader_data;
   }
-  if (std::holds_alternative<std::nullopt_t>(shader_details->disassembly)) {
+  if (!std::holds_alternative<std::string>(shader_details->disassembly)) {
     shader_details->disassembly = computed_sections.disassembly;
   }
-  if (std::holds_alternative<std::nullopt_t>(shader_details->decompilation)) {
+  if (!std::holds_alternative<std::string>(shader_details->decompilation)) {
     shader_details->decompilation = computed_sections.decompilation;
   }
   if (std::holds_alternative<std::string>(shader_details->decompilation)) {
@@ -3041,19 +4447,34 @@ struct LoadedDiskShaderResult {
   std::filesystem::path file_path;
   bool removed = false;
   bool compilation_ok = false;
+  std::string compilation_error;
   bool activated = false;
 };
 
+// Forward-declared so ProcessPendingLiveShaderRequests can call it while keeping its definition next to the overlay's RenderMenuBar caller.
 std::vector<LoadedDiskShaderResult> LoadDiskShaders(reshade::api::device* device, DeviceData* data, bool activate);
 
 [[nodiscard]] ToolResult BuildLoadLiveShadersResult(
     uint32_t device_index,
-    const std::vector<LoadedDiskShaderResult>& results) {
+    const std::vector<LoadedDiskShaderResult>& results,
+    bool dry_run = false) {
   json shader_results = json::array();
   size_t activated_count = 0u;
+  size_t succeeded_count = 0u;
+  size_t failed_count = 0u;
   for (const auto& result : results) {
     if (result.activated) {
       activated_count += 1u;
+    }
+    if (!result.removed && result.compilation_ok) {
+      succeeded_count += 1u;
+    }
+    if (!result.removed && !result.compilation_ok) {
+      failed_count += 1u;
+    }
+    std::vector<devkit_draw_summary::ShaderCompilerDiagnostic> diagnostics;
+    if (!result.compilation_error.empty()) {
+      diagnostics = devkit_draw_summary::ParseShaderCompilerDiagnostics(result.compilation_error);
     }
     shader_results.push_back(devkit_draw_summary::LoadedDiskShaderSummary{
         .hash = FormatShaderHash(result.shader_hash),
@@ -3061,27 +4482,45 @@ std::vector<LoadedDiskShaderResult> LoadDiskShaders(reshade::api::device* device
         .path = result.file_path.string(),
         .removed = result.removed,
         .compilation_ok = result.compilation_ok,
+        .compilation_error = result.compilation_error,
+        .diagnostics = std::move(diagnostics),
         .activated = result.activated,
     });
   }
 
   const auto effective_directory = GetEffectiveLiveDirectory(renodx::utils::shader::compiler::watcher::GetLivePath());
-  auto text = results.empty()
-                  ? std::format("No live shaders were loaded from '{}'.", effective_directory.string())
-                  : std::format(
-                        "Loaded {} live shader file(s) from '{}' for device #{} ({} activated).",
-                        results.size(),
-                        effective_directory.string(),
-                        device_index,
-                        activated_count);
+  std::string text;
+  if (dry_run) {
+    text = (results.empty()
+                ? std::format("Dry run: no live shaders were found in '{}'.", effective_directory.string())
+                : std::format(
+                      "Dry run: compiled {} live shader file(s) from '{}' for device #{} ({} succeeded, {} failed to compile; no live pipelines modified).",
+                      results.size(),
+                      effective_directory.string(),
+                      device_index,
+                      succeeded_count,
+                      failed_count));
+  } else {
+    text = (results.empty()
+                ? std::format("No live shaders were loaded from '{}'.", effective_directory.string())
+                : std::format(
+                      "Loaded {} live shader file(s) from '{}' for device #{} ({} activated, {} failed to compile).",
+                      results.size(),
+                      effective_directory.string(),
+                      device_index,
+                      activated_count,
+                      failed_count));
+  }
 
   return ToolResult{
       .text = std::move(text),
       .structured_content = json{
           {"deviceIndex", device_index},
           {"effectiveDirectory", effective_directory.string()},
+          {"dryRun", dry_run},
           {"loadedCount", results.size()},
           {"activatedCount", activated_count},
+          {"failedCount", failed_count},
           {"shaders", std::move(shader_results)},
       },
   };
@@ -3130,7 +4569,7 @@ std::vector<LoadedDiskShaderResult> LoadDiskShaders(reshade::api::device* device
   try {
     EnsureShaderDataForShaderDetails(device_data->device, shader_details);
     if (output_path.has_value() && !output_path->empty()) {
-      dump_path = std::filesystem::path(*output_path).lexically_normal();
+      dump_path = renodx::utils::path::FromUtf8(*output_path).lexically_normal();
       if (dump_path.has_parent_path()) {
         std::filesystem::create_directories(dump_path.parent_path());
       }
@@ -3158,19 +4597,20 @@ std::vector<LoadedDiskShaderResult> LoadDiskShaders(reshade::api::device* device
     };
   }
 
+  const auto dump_path_utf8 = renodx::utils::path::ToUtf8(dump_path);
   json shader_json = BuildTrackedShaderSummary(shader_hash, *shader_details, true);
-  shader_json["dumpPath"] = dump_path.string();
+  shader_json["dumpPath"] = dump_path_utf8;
 
   return ToolResult{
       .text = std::format(
           "Dumped shader {} from device #{} to '{}'.",
           FormatShaderHash(shader_hash),
           device_index,
-          dump_path.string()),
+          dump_path_utf8),
       .structured_content = json{
           {"deviceIndex", device_index},
           {"shader", std::move(shader_json)},
-          {"outputPath", dump_path.string()},
+          {"outputPath", dump_path_utf8},
       },
   };
 }
@@ -3206,118 +4646,530 @@ std::vector<LoadedDiskShaderResult> LoadDiskShaders(reshade::api::device* device
   };
 }
 
-[[nodiscard]] ToolResult LoadLiveShadersForMcp(uint32_t device_index) {
-  {
-    std::shared_lock list_lock(device_data_list_mutex);
-    if (device_index >= device_data_list.size()) {
-      const auto error = std::format("Device #{} is not available.", device_index);
-      return ToolResult{
-          .text = error,
-          .structured_content = json{{"error", error}},
-          .is_error = true,
-      };
-    }
-  }
-
-  auto request = std::make_shared<PendingLiveShaderRequest>();
-  request->operation = PendingLiveShaderRequest::Operation::LOAD;
-  if (!EnqueuePendingLiveShaderRequest(device_index, request)) {
-    const auto error = std::format("Device #{} is not available.", device_index);
+// Live shader changes run on the present thread, which owns the device's pipelines; the MCP thread waits for them.
+[[nodiscard]] ToolResult RunLiveShaderRequestForMcp(
+    uint32_t device_index,
+    const std::shared_ptr<PendingLiveShaderRequest>& request,
+    std::string_view request_name) {
+  const auto make_error = [](const std::string& error) {
     return ToolResult{
         .text = error,
         .structured_content = json{{"error", error}},
         .is_error = true,
     };
+  };
+  if (!EnqueuePendingLiveShaderRequest(device_index, request)) {
+    return make_error(std::format("Device #{} is not available.", device_index));
   }
+
+  enum class WaitOutcome : std::uint8_t {
+    READY = 0,
+    STOPPING = 1,
+    TIMED_OUT = 2,
+  };
+  const auto wait_for_request = [&](std::unique_lock<std::mutex>* request_lock,
+                                    std::chrono::steady_clock::duration timeout,
+                                    auto&& predicate) -> WaitOutcome {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!predicate()) {
+      if (devkit_mcp_session.stop_requested.load()) {
+        return WaitOutcome::STOPPING;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        return WaitOutcome::TIMED_OUT;
+      }
+      const auto slice = std::min<std::chrono::steady_clock::duration>(
+          std::chrono::milliseconds(100),
+          deadline - now);
+      request->cv.wait_for(*request_lock, slice, predicate);
+    }
+    return WaitOutcome::READY;
+  };
 
   {
     std::unique_lock request_lock(request->mutex);
-    if (!request->cv.wait_for(request_lock, std::chrono::seconds(15), [&request]() { return request->completed || request->started; })) {
+    if (const auto outcome = wait_for_request(&request_lock, std::chrono::seconds(15), [&request]() { return request->completed || request->started; });
+        outcome != WaitOutcome::READY) {
       request->canceled = true;
       request_lock.unlock();
       CancelPendingLiveShaderRequest(device_index, request);
-      return ToolResult{
-          .text = "Timed out waiting for the next present to process the live shader load request.",
-          .structured_content = json{
-              {"error", "Timed out waiting for the next present to process the live shader load request."},
-          },
-          .is_error = true,
-      };
+      if (outcome == WaitOutcome::STOPPING) {
+        return make_error(std::format("The Devkit is shutting down; the {} request was canceled.", request_name));
+      }
+      return make_error(std::format("Timed out waiting for the next present to process the {} request.", request_name));
     }
 
-    if (!request->completed) {
-      request->cv.wait(request_lock, [&request]() { return request->completed; });
+    if (const auto outcome = wait_for_request(&request_lock, std::chrono::seconds(60), [&request]() { return request->completed; });
+        outcome != WaitOutcome::READY) {
+      request->canceled = true;
+      request_lock.unlock();
+      CancelPendingLiveShaderRequest(device_index, request);
+      if (outcome == WaitOutcome::STOPPING) {
+        return make_error(std::format("The Devkit is shutting down; the {} request was canceled.", request_name));
+      }
+      return make_error(std::format("Timed out waiting for the {} request to complete.", request_name));
     }
   }
 
   if (!request->result.has_value()) {
-    return ToolResult{
-        .text = "The live shader load request completed without a result.",
-        .structured_content = json{
-            {"error", "The live shader load request completed without a result."},
-        },
-        .is_error = true,
-    };
+    return make_error(std::format("The {} request completed without a result.", request_name));
   }
-
   return request->result.value();
 }
 
-[[nodiscard]] ToolResult UnloadLiveShadersForMcp(uint32_t device_index) {
-  {
-    std::shared_lock list_lock(device_data_list_mutex);
-    if (device_index >= device_data_list.size()) {
-      const auto error = std::format("Device #{} is not available.", device_index);
-      return ToolResult{
-          .text = error,
-          .structured_content = json{{"error", error}},
-          .is_error = true,
-      };
-    }
-  }
+[[nodiscard]] ToolResult LoadLiveShadersForMcp(uint32_t device_index, bool dry_run) {
+  auto request = std::make_shared<PendingLiveShaderRequest>();
+  request->operation = PendingLiveShaderRequest::Operation::LOAD;
+  request->dry_run = dry_run;
+  return RunLiveShaderRequestForMcp(device_index, request, dry_run ? "live shader dry run" : "live shader load");
+}
 
+[[nodiscard]] ToolResult UnloadLiveShadersForMcp(uint32_t device_index) {
   auto request = std::make_shared<PendingLiveShaderRequest>();
   request->operation = PendingLiveShaderRequest::Operation::UNLOAD;
-  if (!EnqueuePendingLiveShaderRequest(device_index, request)) {
-    const auto error = std::format("Device #{} is not available.", device_index);
+  return RunLiveShaderRequestForMcp(device_index, request, "live shader unload");
+}
+
+[[nodiscard]] ToolResult SetShaderSourceForMcp(uint32_t device_index, uint32_t shader_hash, std::string_view source_name) {
+  auto request = std::make_shared<PendingLiveShaderRequest>();
+  request->operation = PendingLiveShaderRequest::Operation::SET_SOURCE;
+  request->shader_hash = shader_hash;
+  const auto source = ShaderDetails::ParseShaderSourceMcpName(source_name);
+  if (!source.has_value()) {
+    throw std::runtime_error("source must be 'original', 'addon' or 'file'.");
+  }
+  request->source = source.value();
+  return RunLiveShaderRequestForMcp(device_index, request, "shader source");
+}
+
+[[nodiscard]] ToolResult SetDrawBypassForMcp(uint32_t device_index, uint32_t shader_hash, bool bypass_draw) {
+  auto request = std::make_shared<PendingLiveShaderRequest>();
+  request->operation = PendingLiveShaderRequest::Operation::SET_BYPASS;
+  request->shader_hash = shader_hash;
+  request->bypass_draw = bypass_draw;
+  return RunLiveShaderRequestForMcp(device_index, request, "draw bypass");
+}
+
+[[nodiscard]] ToolResult AutoDumpForMcp(std::string_view action) {
+  if (action != "status" && action != "enable" && action != "disable") {
+    return ToolResult{
+        .text = "action must be 'status', 'enable' or 'disable'.",
+        .structured_content = json{{"error", "action must be 'status', 'enable' or 'disable'."}},
+        .is_error = true,
+    };
+  }
+  if (action != "status") {
+    setting_auto_dump.store(action == "enable");
+    auto_dump_save_requested.store(true);
+  }
+  const bool enabled = setting_auto_dump.load();
+  // At most this many shaders are listed per group, newest first; the counts are complete.
+  constexpr std::size_t MAX_LISTED = 64u;
+  json unported = json::array();
+  json dumped = json::array();
+  std::size_t unported_count = 0u;
+  std::shared_lock records_lock(dumped_shader_records_mutex);
+  for (const auto& record : std::views::reverse(dumped_shader_records)) {
+    const json entry = {
+        {"shaderHash", FormatShaderHash(record.shader_hash)},
+        {"file", record.file_name},
+        {"replaced", record.replaced},
+    };
+    if (!record.replaced) {
+      ++unported_count;
+      if (unported.size() < MAX_LISTED) {
+        unported.push_back(entry);
+      }
+    }
+    if (dumped.size() < MAX_LISTED) {
+      dumped.push_back(entry);
+    }
+  }
+  const auto pending_count = renodx::utils::shader::dump::GetPendingDumpCount();
+  return ToolResult{
+      .text = std::format(
+          "Auto Dump {}. {} shaders dumped this session, {} of them unported (no game mod replacement and no live file); {} "
+          "waiting to be dumped. Folder: '{}'.",
+          (enabled ? "on" : "off"),
+          dumped_shader_records.size(),
+          unported_count,
+          pending_count,
+          renodx::utils::path::ToUtf8(renodx::utils::path::GetDumpOutputPath())),
+      .structured_content = json{
+          {"enabled", enabled},
+          {"dumpDirectory", renodx::utils::path::ToUtf8(renodx::utils::path::GetDumpOutputPath())},
+          {"pendingCount", pending_count},
+          {"dumpedCount", dumped_shader_records.size()},
+          {"unportedCount", unported_count},
+          {"unported", std::move(unported)},
+          {"dumped", std::move(dumped)},
+      },
+  };
+}
+
+[[nodiscard]] ToolResult ShaderCoverageForMcp(uint32_t device_index, std::string_view action) {
+  const auto make_error = [](const std::string& error) {
     return ToolResult{
         .text = error,
         .structured_content = json{{"error", error}},
         .is_error = true,
     };
+  };
+  if (action != "start" && action != "status" && action != "stop") {
+    return make_error("action must be 'start', 'status' or 'stop'.");
   }
-
-  {
-    std::unique_lock request_lock(request->mutex);
-    if (!request->cv.wait_for(request_lock, std::chrono::seconds(15), [&request]() { return request->completed || request->started; })) {
-      request->canceled = true;
-      request_lock.unlock();
-      CancelPendingLiveShaderRequest(device_index, request);
-      return ToolResult{
-          .text = "Timed out waiting for the next present to process the live shader unload request.",
-          .structured_content = json{
-              {"error", "Timed out waiting for the next present to process the live shader unload request."},
-          },
-          .is_error = true,
-      };
-    }
-
-    if (!request->completed) {
-      request->cv.wait(request_lock, [&request]() { return request->completed; });
-    }
+  std::shared_lock list_lock(device_data_list_mutex);
+  if (device_index >= device_data_list.size()) {
+    return make_error(std::format("Device #{} is not available.", device_index));
   }
+  auto* device_data = device_data_list[device_index];
+  if (device_data->is_display_proxy) {
+    return make_error("Coverage needs the game's device, not the Display Proxy's.");
+  }
+  auto& coverage = device_data->shader_coverage;
 
-  if (!request->result.has_value()) {
+  if (action == "start") {
+    std::unordered_map<uint32_t, std::string> watched;
+    {
+      std::shared_lock device_lock(device_data->mutex);
+      for (const auto& [shader_hash, details] : device_data->shader_details) {
+        const bool addon = !details.addon_shader.empty();
+        const bool file = details.HasCompiledDiskShader();
+        if (!addon && !file) continue;
+        watched.emplace(shader_hash, (addon && file ? "addon+file" : (addon ? "addon" : "file")));
+      }
+    }
+    if (watched.empty()) {
+      return make_error(std::format("No replaced shader is known on device #{} (no game mod replacement and no live file).", device_index));
+    }
+    const auto watched_count = watched.size();
+    {
+      // Checked and set under the lock, so two clients starting at once cannot reset each other's recording.
+      std::unique_lock coverage_lock(coverage.mutex);
+      if (device_data->shader_coverage_active.load(std::memory_order_relaxed)) {
+        return make_error("A coverage recording is already running on this device: call with action 'stop' first.");
+      }
+      coverage.frame = 0u;
+      coverage.started = std::chrono::steady_clock::now();
+      coverage.watched = std::move(watched);
+      coverage.entries.clear();
+      device_data->shader_coverage_active.store(true, std::memory_order_relaxed);
+    }
     return ToolResult{
-        .text = "The live shader unload request completed without a result.",
-        .structured_content = json{
-            {"error", "The live shader unload request completed without a result."},
-        },
-        .is_error = true,
+        .text = std::format(
+            "Recording which of the {} replaced shaders on device #{} draw. Play through what should be covered (menus, "
+            "videos, fades, gameplay), then call with action 'stop'.",
+            watched_count,
+            device_index),
+        .structured_content = json{{"deviceIndex", device_index}, {"recording", true}, {"watchedShaders", watched_count}},
     };
   }
 
-  return request->result.value();
+  if (action == "stop") {
+    std::unique_lock coverage_lock(coverage.mutex);
+    if (device_data->shader_coverage_active.exchange(false, std::memory_order_relaxed)) {
+      coverage.stopped = std::chrono::steady_clock::now();
+    }
+  }
+  // At most this many shaders are listed per group; the counts are complete.
+  constexpr std::size_t MAX_LISTED = 64u;
+  std::shared_lock coverage_lock(coverage.mutex);
+  if (coverage.watched.empty()) {
+    return make_error("No coverage recording was started on this device.");
+  }
+  const bool recording = device_data->shader_coverage_active.load(std::memory_order_relaxed);
+  const auto seconds =
+      std::chrono::duration<double>((recording ? std::chrono::steady_clock::now() : coverage.stopped) - coverage.started).count();
+  std::vector<uint32_t> hashes;
+  hashes.reserve(coverage.watched.size());
+  for (const auto& [shader_hash, source] : coverage.watched) {
+    hashes.push_back(shader_hash);
+  }
+  std::ranges::sort(hashes);
+  json never_drawn = json::array();
+  json drawn = json::array();
+  std::size_t never_drawn_count = 0u;
+  for (const auto shader_hash : hashes) {
+    const auto entry = coverage.entries.find(shader_hash);
+    const auto& source = coverage.watched.at(shader_hash);
+    if (entry == coverage.entries.end()) {
+      ++never_drawn_count;
+      if (never_drawn.size() < MAX_LISTED) {
+        never_drawn.push_back(json{{"shaderHash", FormatShaderHash(shader_hash)}, {"source", source}});
+      }
+      continue;
+    }
+    if (drawn.size() < MAX_LISTED) {
+      drawn.push_back(json{
+          {"shaderHash", FormatShaderHash(shader_hash)},
+          {"source", source},
+          {"draws", entry->second.draws},
+          {"framesSeen", entry->second.frames_seen},
+          {"firstFrame", entry->second.first_frame},
+          {"lastFrame", entry->second.last_frame},
+      });
+    }
+  }
+  return ToolResult{
+      .text = std::format(
+          "{} {} replaced shaders over {} frames ({:.0f} s): {} drew, {} never drew{}.",
+          (recording ? "Recording:" : "Recorded:"),
+          hashes.size(),
+          coverage.frame,
+          seconds,
+          hashes.size() - never_drawn_count,
+          never_drawn_count,
+          (never_drawn_count == 0u ? "" : " (listed first: these replacements were not exercised)")),
+      .structured_content = json{
+          {"deviceIndex", device_index},
+          {"recording", recording},
+          {"frames", coverage.frame},
+          {"seconds", seconds},
+          {"watchedShaders", hashes.size()},
+          {"neverDrawnCount", never_drawn_count},
+          {"neverDrawn", std::move(never_drawn)},
+          {"drawn", std::move(drawn)},
+      },
+  };
+}
+
+[[nodiscard]] ToolResult WriteShaderStubForMcp(
+    uint32_t device_index,
+    uint32_t shader_hash,
+    const std::optional<std::string>& output_directory) {
+  const auto make_error = [](const std::string& error) {
+    return ToolResult{
+        .text = error,
+        .structured_content = json{{"error", error}},
+        .is_error = true,
+    };
+  };
+
+  auto device_api = reshade::api::device_api::d3d11;
+  auto shader_type = static_cast<reshade::api::pipeline_stage>(0);
+  std::optional<renodx::utils::shader::compiler::directx::DxilProgramVersion> program_version;
+  {
+    // The list lock keeps device_data->device valid through the bytecode load below.
+    std::shared_lock list_lock(device_data_list_mutex);
+    if (device_index >= device_data_list.size()) {
+      return make_error(std::format("Device #{} is not available.", device_index));
+    }
+    auto* device_data = device_data_list[device_index];
+    device_api = device_data->device->get_api();
+    std::vector<uint8_t> shader_data;
+    {
+      std::shared_lock device_lock(device_data->mutex);
+      const auto iterator = device_data->shader_details.find(shader_hash);
+      if (iterator == device_data->shader_details.end()) {
+        return make_error(std::format("Shader {} is not tracked on device #{}.", FormatShaderHash(shader_hash), device_index));
+      }
+      shader_type = iterator->second.shader_type;
+      program_version = iterator->second.program_version;
+      shader_data = iterator->second.shader_data;
+    }
+    // OnBindPipeline decodes the shader model only while a snapshot is captured; read it from the bytecode otherwise.
+    if (!program_version.has_value() && renodx::utils::device::IsDirectX(device_api)) {
+      try {
+        if (shader_data.empty()) {
+          shader_data = LoadShaderDataForShaderHash(device_data->device, shader_hash);
+        }
+        program_version = renodx::utils::shader::compiler::directx::DecodeShaderVersion(shader_data);
+      } catch (const std::exception& exception) {
+        return make_error(std::format(
+            "The shader model of {} could not be read from its bytecode: {}",
+            FormatShaderHash(shader_hash),
+            exception.what()));
+      }
+    }
+  }
+
+  auto map_glsl_stage = [](reshade::api::pipeline_stage stage) -> std::string {
+    switch (stage) {
+      case reshade::api::pipeline_stage::vertex_shader:   return "vert";
+      case reshade::api::pipeline_stage::pixel_shader:    return "frag";
+      case reshade::api::pipeline_stage::compute_shader:  return "comp";
+      case reshade::api::pipeline_stage::hull_shader:     return "tesc";
+      case reshade::api::pipeline_stage::domain_shader:   return "tese";
+      case reshade::api::pipeline_stage::geometry_shader: return "geom";
+      default:                                            return "";
+    }
+  };
+
+  std::string shader_target;
+  std::string stub_filename;
+  bool is_shader_model_5_1 = false;
+  bool is_dxil = false;
+
+  if (renodx::utils::device::IsDirectX(device_api)) {
+    if (!program_version.has_value()) {
+      return make_error(std::format("The shader model of {} could not be determined.", FormatShaderHash(shader_hash)));
+    }
+    if (program_version->GetMajor() < 4u) {
+      return make_error(std::format(
+          "Shader {} is shader model {}.{}; stubs are only supported for DXBC (SM 4/5) and DXIL (SM 6+) on DirectX, "
+          "plus Vulkan and OpenGL. devkit_get_shader still shows its disassembly.",
+          FormatShaderHash(shader_hash),
+          program_version->GetMajor(),
+          program_version->GetMinor()));
+    }
+    const std::string_view kind_abbr = program_version->GetKindAbbr();
+    if (kind_abbr == "??") {
+      return make_error(std::format(
+          "Shader {} has an unsupported DirectX shader kind ({}).",
+          FormatShaderHash(shader_hash),
+          program_version->GetKind()));
+    }
+    shader_target = std::format(
+        "{}_{}_{}",
+        kind_abbr,
+        program_version->GetMajor(),
+        program_version->GetMinor());
+    stub_filename = std::format("0x{:08X}.{}.hlsl", shader_hash, shader_target);
+    is_shader_model_5_1 = (program_version->GetMajor() == 5u && program_version->GetMinor() == 1u);
+    is_dxil = (program_version->GetMajor() >= 6u);
+  } else if (device_api == reshade::api::device_api::vulkan) {
+    shader_target = map_glsl_stage(shader_type);
+    if (shader_target.empty()) {
+      if (const auto disassembly = BuildMcpShaderDisassemblySection(device_index, shader_hash); disassembly.available) {
+        if (disassembly.text.find("OpExecutionModel Vertex") != std::string::npos) {
+          shader_target = "vert";
+        } else if (disassembly.text.find("OpExecutionModel Fragment") != std::string::npos) {
+          shader_target = "frag";
+        } else if (disassembly.text.find("OpExecutionModel GLCompute") != std::string::npos) {
+          shader_target = "comp";
+        } else if (disassembly.text.find("OpExecutionModel TessellationControl") != std::string::npos) {
+          shader_target = "tesc";
+        } else if (disassembly.text.find("OpExecutionModel TessellationEvaluation") != std::string::npos) {
+          shader_target = "tese";
+        } else if (disassembly.text.find("OpExecutionModel Geometry") != std::string::npos) {
+          shader_target = "geom";
+        }
+      }
+    }
+    if (shader_target.empty()) {
+      return make_error(std::format(
+          "Shader {} has an unknown Vulkan stage; draw with it once or inspect via devkit_get_shader.",
+          FormatShaderHash(shader_hash)));
+    }
+    stub_filename = std::format("0x{:08X}.{}.vk.glsl", shader_hash, shader_target);
+  } else if (device_api == reshade::api::device_api::opengl) {
+    shader_target = map_glsl_stage(shader_type);
+    if (shader_target.empty()) {
+      stub_filename = std::format("0x{:08X}.glsl", shader_hash);
+      shader_target = "glsl";
+    } else {
+      stub_filename = std::format("0x{:08X}.{}.glsl", shader_hash, shader_target);
+    }
+  } else {
+    return make_error(std::format(
+        "Device #{} API ({}) does not support shader stub generation.",
+        device_index,
+        StreamToString(device_api)));
+  }
+
+  const auto directory = (output_directory.has_value()
+                              ? renodx::utils::path::FromUtf8(output_directory.value())
+                              : renodx::utils::path::GetDumpOutputPath());
+  const auto directory_utf8 = renodx::utils::path::ToUtf8(directory);
+  if (!directory.is_absolute()) {
+    return make_error(std::format("outputDirectory must be an absolute path: '{}'.", directory_utf8));
+  }
+  // The watcher scans the live folder recursively: a live path set to an ancestor of the dump folder would compile and
+  // activate a default stub at once. An explicit outputDirectory inside the live folder is the caller's choice.
+  if (!output_directory.has_value()) {
+    const auto live_directory = GetEffectiveLiveDirectory(renodx::utils::shader::compiler::watcher::GetLivePath());
+    const auto relative_to_live = directory.lexically_normal().lexically_relative(live_directory.lexically_normal());
+    if (!relative_to_live.empty() && *relative_to_live.begin() != "..") {
+      return make_error(std::format(
+          "The dump folder '{}' is inside the live shader folder '{}', where a stub would be compiled and activated; "
+          "pass outputDirectory.",
+          directory_utf8,
+          renodx::utils::path::ToUtf8(live_directory)));
+    }
+  }
+  std::error_code directory_error;
+  std::filesystem::create_directories(directory, directory_error);
+  if (!std::filesystem::is_directory(directory)) {
+    return make_error(std::format("Cannot create or use the folder '{}'.", directory_utf8));
+  }
+
+  // Any file named for this hash counts (mods name theirs <name>_0x<HASH>.<target>.hlsl): the loader would see two.
+  const auto hash_marker = std::format("0X{:08X}.", shader_hash);
+  for (const auto& entry : std::filesystem::directory_iterator(directory, directory_error)) {
+    const auto entry_file_name = renodx::utils::path::ToUtf8(entry.path().filename());
+    auto upper_file_name = entry_file_name;
+    std::ranges::transform(upper_file_name, upper_file_name.begin(), [](unsigned char character) {
+      return static_cast<char>(std::toupper(character));
+    });
+    if (upper_file_name.find(hash_marker) != std::string::npos) {
+      return make_error(std::format(
+          "'{}' already holds a file for {} ('{}'); nothing was overwritten.",
+          directory_utf8,
+          FormatShaderHash(shader_hash),
+          entry_file_name));
+    }
+  }
+
+  const auto file_path = directory / stub_filename;
+  const auto file_path_utf8 = renodx::utils::path::ToUtf8(file_path);
+
+  const auto decompilation = BuildMcpShaderDecompilationSection(device_index, shader_hash);
+  if (!decompilation.available) {
+    return make_error(std::format(
+        "Shader {} could not be decompiled: {}",
+        FormatShaderHash(shader_hash),
+        decompilation.error.value_or("no decompilation")));
+  }
+
+  std::string stub_text = decompilation.text;
+  if (device_api == reshade::api::device_api::opengl) {
+    while (!stub_text.empty() && stub_text.back() == '\0') {
+      stub_text.pop_back();
+    }
+  } else if (is_dxil) {
+    stub_text = std::format(
+        "// Decompiled from SM {}.{} DXIL via RenoDX DXC decompiler.\n"
+        "// Verify entry point, signatures, and resource bindings before live compilation.\n\n{}",
+        program_version->GetMajor(),
+        program_version->GetMinor(),
+        stub_text);
+  }
+
+  {
+    // Binary, so line endings stay as the decompiler wrote them.
+    std::ofstream stub_file(file_path, std::ios::binary);
+    stub_file.write(stub_text.data(), static_cast<std::streamsize>(stub_text.size()));
+    stub_file.close();
+    if (!stub_file) {
+      return make_error(std::format("Failed to write '{}'.", file_path_utf8));
+    }
+  }
+
+  std::string note;
+  if (is_shader_model_5_1) {
+    note = " SM 5.1: check its register spaces and resource arrays against the disassembly before loading it.";
+  } else if (is_dxil) {
+    note = " SM 6+ DXIL: check entry point, signatures, and resource bindings before loading it.";
+  }
+  return ToolResult{
+      .text = std::format(
+          "Wrote the decompiled {} shader {} to '{}' ({} bytes). Edit it, put it in the live shader folder, then "
+          "devkit_load_live_shaders and devkit_set_shader_source 'file' (or an A/B with abSourceB 'file').{}",
+          shader_target,
+          FormatShaderHash(shader_hash),
+          file_path_utf8,
+          stub_text.size(),
+          note),
+      .structured_content = json{
+          {"deviceIndex", device_index},
+          {"shaderHash", FormatShaderHash(shader_hash)},
+          {"api", StreamToString(device_api)},
+          {"shaderTarget", shader_target},
+          {"path", file_path_utf8},
+          {"bytes", stub_text.size()},
+      },
+  };
 }
 
 [[nodiscard]] ToolResult SetResourceCloneForMcp(uint32_t device_index, std::uint64_t resource_handle, bool enabled) {
@@ -3390,6 +5242,204 @@ std::vector<LoadedDiskShaderResult> LoadDiskShaders(reshade::api::device* device
           {"changed", changed},
           {"before", before},
           {"after", after},
+      },
+  };
+}
+
+[[nodiscard]] ToolResult UpgradeRulesForMcp(
+    std::uint32_t device_index,
+    std::string_view action,
+    const std::optional<std::uint64_t>& resource_handle,
+    const std::optional<std::int64_t>& rule_slot,
+    std::int32_t creation_index,
+    bool allow_multiple) {
+  const auto make_error = [](const std::string& error) {
+    return ToolResult{
+        .text = error,
+        .structured_content = json{{"error", error}},
+        .is_error = true,
+    };
+  };
+
+  std::string action_text;
+  if (action == "add") {
+    if (!resource_handle.has_value()) return make_error("add needs resourceHandle.");
+    std::shared_lock list_lock(device_data_list_mutex);
+    if (device_index >= device_data_list.size()) return make_error(std::format("Device #{} is not available.", device_index));
+    auto* device = device_data_list[device_index]->device;
+    if (device_data_list[device_index]->is_display_proxy) return make_error("The Display Proxy device has no game resources.");
+
+    // Copied under the tracking map's lock: the entry can change or go once the lock is released.
+    renodx::utils::resource::ResourceInfo info;
+    const bool tracked = renodx::utils::resource::GetResourceInfo(
+        reshade::api::resource{resource_handle.value()},
+        [&info](const renodx::utils::resource::ResourceInfo& tracked_info) {
+          info = tracked_info;
+        });
+    if (!tracked) return make_error(std::format("Resource {} is not tracked.", FormatHandle(resource_handle.value())));
+    if (info.device != device) return make_error(std::format("Resource {} belongs to a different device.", FormatHandle(resource_handle.value())));
+    if (info.destroyed) return make_error("The resource was destroyed.");
+    if (info.is_clone) return make_error("The resource is a clone; add the rule for the game's own resource.");
+    if (info.is_swap_chain) return make_error("Swap chain buffers are upgraded by a mod's swap chain settings, not by rules.");
+    if (info.upgraded) return make_error("The resource is already upgraded.");
+    if (info.desc.type != reshade::api::resource_type::texture_2d
+        && info.desc.type != reshade::api::resource_type::texture_3d
+        && info.desc.type != reshade::api::resource_type::surface) {
+      return make_error("Only 2D/3D textures and surfaces can be upgraded.");
+    }
+    if (renodx::utils::bitwise::HasAnyFlag(
+            info.desc.flags,
+            reshade::api::resource_flags::shared | reshade::api::resource_flags::shared_nt_handle)) {
+      return make_error("Shared resources are not upgraded: another device or process reads them in their original format.");
+    }
+    if (renodx::utils::bitwise::HasFlag(info.desc.usage, reshade::api::resource_usage::depth_stencil)) {
+      return make_error("Depth-stencil resources are not upgraded.");
+    }
+
+    // The tracked usage includes the copy_source the Devkit adds to Vulkan images; the upgrade's create_resource runs
+    // after the Devkit's (registration order in DllMain), so it compares against the same usage.
+    const auto rule_text = std::format(
+        "old_format={} new_format={} width={} height={} depth={} usage=0x{:X} state=0x{:X} index={}",
+        StreamToString(info.desc.texture.format),
+        StreamToString(GetUpgradeRuleNewFormat(info.desc.texture.format)),
+        info.desc.texture.width,
+        info.desc.texture.height,
+        info.desc.texture.depth_or_layers,
+        static_cast<std::uint32_t>(info.desc.usage),
+        static_cast<std::uint32_t>(info.initial_state),
+        creation_index);
+    std::string parse_error;
+    const auto rule = ParseUpgradeRule(rule_text, 0u, &parse_error);
+    if (!rule.has_value()) return make_error(std::format("This resource cannot become a rule: {}", parse_error));
+
+    // Dry run on the live resources: what the rule would match if they were created again.
+    constexpr std::size_t MAX_LISTED_MATCHES = 16u;
+    std::size_t match_count = 0u;
+    json matches = json::array();
+    renodx::utils::resource::ForEachResourceInfo([&](const renodx::utils::resource::ResourceInfo& candidate) {
+      if (candidate.device != device || candidate.destroyed || candidate.is_clone) return;
+      if (candidate.is_swap_chain || candidate.upgraded) return;
+      if (!rule->CheckResourceDesc(candidate.desc, {}, candidate.initial_state)) return;
+      ++match_count;
+      if (matches.size() < MAX_LISTED_MATCHES) {
+        matches.push_back(FormatHandle(candidate.resource.handle));
+      }
+    });
+    if (match_count > 1u && creation_index == -1 && !allow_multiple) {
+      return ToolResult{
+          .text = std::format(
+              "Not added: the rule matches {} live resources, not only this one. The Devkit does not know their creation "
+              "order: pass allowMultiple true to upgrade all of them, or try index values (counted from 0 among matching "
+              "creations since the last swap chain creation or resize) and check which resource comes out RGBA16F.",
+              match_count),
+          .structured_content = json{
+              {"error", "rule matches more than one resource"},
+              {"rule", rule_text},
+              {"matchCount", match_count},
+              {"matches", std::move(matches)},
+          },
+          .is_error = true,
+      };
+    }
+
+    const std::unique_lock lock(upgrade_rules_ini.mutex);
+    if (std::ranges::find(upgrade_rules_ini.rules, rule_text) != upgrade_rules_ini.rules.end()) return make_error("The same rule is already saved.");
+    if (upgrade_rules_ini.rules.size() >= MAX_UPGRADE_RULES) {
+      return make_error(std::format("At most {} rules; remove one first.", MAX_UPGRADE_RULES));
+    }
+    upgrade_rules_ini.rules.push_back(rule_text);
+    upgrade_rules_save_requested.store(true);
+    action_text = std::format(
+        "Rule {} saved: {} (matches {} live resource{} now). ",
+        upgrade_rules_ini.rules.size() - 1u,
+        rule_text,
+        match_count,
+        (match_count == 1u ? "" : "s"));
+  } else if (action == "remove") {
+    if (!rule_slot.has_value()) return make_error("remove needs rule.");
+    const std::unique_lock lock(upgrade_rules_ini.mutex);
+    if (rule_slot.value() < 0 || std::cmp_greater_equal(rule_slot.value(), upgrade_rules_ini.rules.size())) {
+      return make_error(std::format("There is no saved rule {}.", rule_slot.value()));
+    }
+    upgrade_rules_ini.rules.erase(upgrade_rules_ini.rules.begin() + rule_slot.value());
+    if (upgrade_rules_ini.rules.empty()) {
+      upgrade_rules_ini.enabled = false;
+    }
+    upgrade_rules_save_requested.store(true);
+    action_text = std::format("Rule {} removed; later rules moved up one. ", rule_slot.value());
+  } else if (action == "clear") {
+    const std::unique_lock lock(upgrade_rules_ini.mutex);
+    upgrade_rules_ini.rules.clear();
+    upgrade_rules_ini.enabled = false;
+    upgrade_rules_save_requested.store(true);
+    action_text = "All rules removed. ";
+  } else if (action == "enable" || action == "disable") {
+    const std::unique_lock lock(upgrade_rules_ini.mutex);
+    if (action == "enable" && upgrade_rules_ini.rules.empty()) return make_error("There are no saved rules to enable.");
+    upgrade_rules_ini.enabled = (action == "enable");
+    upgrade_rules_save_requested.store(true);
+    // Re-enabled after the guard tripped: the failed launch's marker would trip it again at the next launch.
+    if (action == "enable" && upgrade_rules_launch_state == UpgradeRulesLaunchState::CRASH_GUARD) {
+      std::error_code marker_error;
+      std::filesystem::remove(GetUpgradeRulesLaunchMarkerPath(), marker_error);
+    }
+    action_text = std::format("Rules {}. ", (action == "enable" ? "enabled" : "disabled"));
+  } else if (action != "status") {
+    return make_error("action must be 'status', 'add', 'remove', 'clear', 'enable' or 'disable'.");
+  }
+
+  const auto launch_state = upgrade_rules_launch_state.load();
+  const char* launch_state_name = "off";
+  switch (launch_state) {
+    case UpgradeRulesLaunchState::APPLIED:
+      launch_state_name = "applied";
+      break;
+    case UpgradeRulesLaunchState::MOD_OWNS_UPGRADES:
+      launch_state_name = "mod_owns_upgrades";
+      break;
+    case UpgradeRulesLaunchState::CRASH_GUARD:
+      launch_state_name = "crash_guard";
+      break;
+    case UpgradeRulesLaunchState::OFF:
+      break;
+  }
+
+  // Only rules this launch applies. upgradeCount counts matching creations since the last swap chain creation or resize
+  // (upgrade::OnInitSwapchain resets it): the rule upgraded when it exceeds index (above 0 for index -1).
+  json applied_rules = json::array();
+  if (launch_state == UpgradeRulesLaunchState::APPLIED) {
+    for (std::size_t slot = 0u; slot < launch_upgrade_rule_texts.size(); ++slot) {
+      applied_rules.push_back({
+          {"rule", slot},
+          {"text", launch_upgrade_rule_texts[slot]},
+          {"upgradeCount", launch_upgrade_counts[slot].load()},
+      });
+    }
+  }
+
+  json saved_rules = json::array();
+  bool enabled_next_launch = false;
+  {
+    const std::shared_lock lock(upgrade_rules_ini.mutex);
+    for (std::size_t slot = 0u; slot < upgrade_rules_ini.rules.size(); ++slot) {
+      saved_rules.push_back({{"rule", slot}, {"text", upgrade_rules_ini.rules[slot]}});
+    }
+    enabled_next_launch = upgrade_rules_ini.enabled;
+  }
+
+  return ToolResult{
+      .text = std::format(
+          "{}This launch: {} ({} rule(s) applied). Next launch: {} saved rule(s), {}. Changes apply only after a restart.",
+          action_text,
+          launch_state_name,
+          applied_rules.size(),
+          saved_rules.size(),
+          (enabled_next_launch ? "enabled" : "disabled")),
+      .structured_content = json{
+          {"launchState", launch_state_name},
+          {"appliedRules", std::move(applied_rules)},
+          {"enabledNextLaunch", enabled_next_launch},
+          {"savedRules", std::move(saved_rules)},
       },
   };
 }
@@ -3512,60 +5562,171 @@ std::vector<LoadedDiskShaderResult> LoadDiskShaders(reshade::api::device* device
     };
   }
 
-  const auto* blocked_reason = GetResourceCloneToggleBlockedReason(device, info, true, &devkit_texture_file_clone_target);
-  if (blocked_reason != nullptr) {
-    return ToolResult{
-        .text = blocked_reason,
-        .structured_content = json{{"error", blocked_reason}},
-        .is_error = true,
-    };
-  }
-
-  std::uint32_t png_width = 0u;
-  std::uint32_t png_height = 0u;
-  std::vector<std::uint8_t> rgba_pixels = {};
-  if (!renodx::utils::png::ReadRgba8(path, png_width, png_height, rgba_pixels)) {
-    const auto error = std::format("Failed to read PNG '{}'.", path.string());
+  const auto make_error = [](const std::string& error) {
     return ToolResult{
         .text = error,
         .structured_content = json{{"error", error}},
         .is_error = true,
     };
+  };
+
+  auto extension_lower = path.extension().string();
+  std::ranges::transform(extension_lower, extension_lower.begin(), [](unsigned char ch) {
+    return static_cast<char>(std::tolower(ch));
+  });
+  const bool is_exr = (extension_lower == ".exr");
+
+  const bool already_cloned = info->clone_enabled && info->clone.handle != 0u;
+  renodx::utils::resource::ResourceUpgradeInfo* clone_target = info->clone_target;
+  if (!already_cloned) {
+    if (clone_target == nullptr) {
+      if (is_exr && !renodx::utils::resource::replace::IsSupportedPngFormat(info->desc.texture.format)) {
+        clone_target = &devkit_exr_file_clone_target;
+      } else {
+        clone_target = &devkit_texture_file_clone_target;
+      }
+    }
+    const auto* blocked_reason = GetResourceCloneToggleBlockedReason(device, info, true, clone_target);
+    if (blocked_reason != nullptr) {
+      return make_error(blocked_reason);
+    }
+  } else {
+    if (info->destroyed) {
+      return make_error("Resource was destroyed.");
+    }
+    if (info->desc.type != reshade::api::resource_type::texture_2d
+        && info->desc.type != reshade::api::resource_type::surface) {
+      return make_error("Only 2D textures are supported for file replacement.");
+    }
+    if (info->desc.texture.samples != 1u
+        || info->desc.texture.depth_or_layers != 1u
+        || std::max<std::uint32_t>(info->desc.texture.levels, 1u) != 1u) {
+      return make_error("Only single-sample, single-layer, single-mip textures are supported for file replacement.");
+    }
   }
 
-  if (png_width != info->desc.texture.width || png_height != info->desc.texture.height) {
-    const auto error = std::format(
-        "PNG dimensions {}x{} do not match resource dimensions {}x{}.",
-        png_width,
-        png_height,
+  std::uint32_t image_width = 0u;
+  std::uint32_t image_height = 0u;
+  std::vector<std::uint8_t> rgba8_pixels = {};
+  std::vector<std::uint16_t> rgba16f_pixels = {};
+  if (is_exr) {
+    try {
+      renodx::utils::exr::ReadRgba16f(path, &image_width, &image_height, &rgba16f_pixels);
+    } catch (const std::exception& exception) {
+      return make_error(std::format("Failed to read EXR '{}': {}", path.string(), exception.what()));
+    }
+  } else {
+    if (!renodx::utils::png::ReadRgba8(path, image_width, image_height, rgba8_pixels)) {
+      return make_error(std::format("Failed to read PNG '{}'.", path.string()));
+    }
+  }
+
+  if (image_width != info->desc.texture.width || image_height != info->desc.texture.height) {
+    return make_error(std::format(
+        "{} dimensions {}x{} do not match resource dimensions {}x{}.",
+        (is_exr ? "EXR" : "PNG"),
+        image_width,
+        image_height,
         info->desc.texture.width,
-        info->desc.texture.height);
-    return ToolResult{
-        .text = error,
-        .structured_content = json{{"error", error}},
-        .is_error = true,
-    };
+        info->desc.texture.height));
   }
 
   const auto before = devkit_resource_clone::TrackedResourceSummary(*info);
-  (void)SetResourceCloneHotSwapState(device, info->resource, true, &devkit_texture_file_clone_target);
+  if (!already_cloned) {
+    (void)SetResourceCloneHotSwapState(device, info->resource, true, clone_target);
+  }
   const auto clone = renodx::utils::resource::upgrade::GetResourceClone(info->resource);
   auto* updated_info = TryGetTrackedResourceInfo(info->resource);
   if (clone.handle == 0u || updated_info == nullptr || updated_info->clone.handle == 0u) {
-    const auto* const error = "Failed to create a clone resource for file replacement.";
-    return ToolResult{
-        .text = error,
-        .structured_content = json{{"error", error}},
-        .is_error = true,
-    };
+    return make_error("Failed to create a clone resource for file replacement.");
   }
 
-  reshade::api::subresource_data data = {
-      .data = rgba_pixels.data(),
-      .row_pitch = png_width * 4u,
-      .slice_pitch = png_width * png_height * 4u,
-  };
-  device->update_texture_region(data, clone, 0u, nullptr);
+  const auto clone_desc = (updated_info->clone_desc.texture.format != reshade::api::format::unknown)
+                              ? updated_info->clone_desc
+                              : device->get_resource_desc(clone);
+  const auto clone_format = reshade::api::format_to_default_typed(clone_desc.texture.format);
+
+  if (is_exr) {
+    if (clone_format == reshade::api::format::r16g16b16a16_float) {
+      const reshade::api::subresource_data data = {
+          .data = rgba16f_pixels.data(),
+          .row_pitch = image_width * 4u * static_cast<uint32_t>(sizeof(std::uint16_t)),
+          .slice_pitch = image_width * image_height * 4u * static_cast<uint32_t>(sizeof(std::uint16_t)),
+      };
+      device->update_texture_region(data, clone, 0u, nullptr);
+    } else if (clone_format == reshade::api::format::r32g32b32a32_float) {
+      std::vector<float> rgba32f_pixels(rgba16f_pixels.size());
+      for (std::size_t i = 0u; i < rgba16f_pixels.size(); ++i) {
+        rgba32f_pixels[i] = renodx::utils::float16::Decode(rgba16f_pixels[i]);
+      }
+      const reshade::api::subresource_data data = {
+          .data = rgba32f_pixels.data(),
+          .row_pitch = image_width * 4u * static_cast<uint32_t>(sizeof(float)),
+          .slice_pitch = image_width * image_height * 4u * static_cast<uint32_t>(sizeof(float)),
+      };
+      device->update_texture_region(data, clone, 0u, nullptr);
+    } else if (renodx::utils::resource::replace::IsSupportedPngFormat(clone_format)) {
+      const bool is_bgra = renodx::utils::resource::replace::IsBgraFamily(clone_format);
+      const bool is_srgb =
+          clone_format == reshade::api::format::r8g8b8a8_unorm_srgb
+          || clone_format == reshade::api::format::r8g8b8x8_unorm_srgb
+          || clone_format == reshade::api::format::b8g8r8a8_unorm_srgb
+          || clone_format == reshade::api::format::b8g8r8x8_unorm_srgb;
+      const bool opaque_alpha =
+          clone_format == reshade::api::format::r8g8b8x8_unorm
+          || clone_format == reshade::api::format::r8g8b8x8_unorm_srgb
+          || clone_format == reshade::api::format::b8g8r8x8_unorm
+          || clone_format == reshade::api::format::b8g8r8x8_unorm_srgb;
+      const auto pixel_count = static_cast<std::size_t>(image_width) * static_cast<std::size_t>(image_height);
+      rgba8_pixels.resize(pixel_count * 4u);
+      const auto encode_channel = [is_srgb](float linear_value, bool apply_srgb) -> std::uint8_t {
+        if (!std::isfinite(linear_value)) return 0u;
+        float clamped = std::clamp(linear_value, 0.0f, 1.0f);
+        if (apply_srgb && is_srgb) {
+          clamped = devkit_resource_analysis::internal::LinearToSrgb(clamped);
+        }
+        return static_cast<std::uint8_t>(std::lround(clamped * 255.0f));
+      };
+      for (std::size_t i = 0u; i < pixel_count; ++i) {
+        const std::size_t offset = i * 4u;
+        const auto r = encode_channel(renodx::utils::float16::Decode(rgba16f_pixels[offset + 0u]), true);
+        const auto g = encode_channel(renodx::utils::float16::Decode(rgba16f_pixels[offset + 1u]), true);
+        const auto b = encode_channel(renodx::utils::float16::Decode(rgba16f_pixels[offset + 2u]), true);
+        const auto a = opaque_alpha ? std::uint8_t{255u} : encode_channel(renodx::utils::float16::Decode(rgba16f_pixels[offset + 3u]), false);
+        rgba8_pixels[offset + 0u] = is_bgra ? b : r;
+        rgba8_pixels[offset + 1u] = g;
+        rgba8_pixels[offset + 2u] = is_bgra ? r : b;
+        rgba8_pixels[offset + 3u] = a;
+      }
+      const reshade::api::subresource_data data = {
+          .data = rgba8_pixels.data(),
+          .row_pitch = image_width * 4u,
+          .slice_pitch = image_width * image_height * 4u,
+      };
+      device->update_texture_region(data, clone, 0u, nullptr);
+    } else {
+      return make_error(std::format(
+          "Clone format {} is not supported for EXR upload (expected r16g16b16a16_float, r32g32b32a32_float, or RGBA8/BGRA8).",
+          StreamToString(clone_format)));
+    }
+  } else {
+    if (!renodx::utils::resource::replace::IsSupportedPngFormat(clone_format)) {
+      return make_error(std::format(
+          "Clone format {} is not supported for PNG upload (expected RGBA8/BGRA8).",
+          StreamToString(clone_format)));
+    }
+    if (renodx::utils::resource::replace::IsBgraFamily(clone_format)) {
+      for (std::size_t i = 0u; i + 3u < rgba8_pixels.size(); i += 4u) {
+        std::swap(rgba8_pixels[i + 0u], rgba8_pixels[i + 2u]);
+      }
+    }
+    const reshade::api::subresource_data data = {
+        .data = rgba8_pixels.data(),
+        .row_pitch = image_width * 4u,
+        .slice_pitch = image_width * image_height * 4u,
+    };
+    device->update_texture_region(data, clone, 0u, nullptr);
+  }
 
   const auto after = devkit_resource_clone::TrackedResourceSummary(*updated_info);
   return ToolResult{
@@ -3901,7 +6062,8 @@ std::vector<LoadedDiskShaderResult> LoadDiskShaders(reshade::api::device* device
 void ProcessPendingLiveShaderRequests(
     const std::deque<std::shared_ptr<PendingLiveShaderRequest>>& requests,
     uint32_t device_index,
-    DeviceData* device_data) {
+    DeviceData* device_data,
+    reshade::api::command_queue* queue) {
   for (const auto& request : requests) {
     {
       std::scoped_lock request_lock(request->mutex);
@@ -3925,31 +6087,141 @@ void ProcessPendingLiveShaderRequests(
     try {
       switch (request->operation) {
         case PendingLiveShaderRequest::Operation::LOAD: {
-          setting_live_reload = false;
           std::vector<LoadedDiskShaderResult> load_results = {};
-          {
-            std::unique_lock device_lock(device_data->mutex);
-            load_results = LoadDiskShaders(device_data->device, device_data, true);
+          if (request->dry_run) {
+            renodx::utils::shader::compiler::watcher::SetDeviceApi(device_data->device->get_api());
+            renodx::utils::shader::compiler::watcher::CompileSync();
+            const auto custom_shaders = renodx::utils::shader::compiler::watcher::GetCompiledShaders();
+            load_results.reserve(custom_shaders.size());
+            for (const auto& [shader_hash, custom_shader] : custom_shaders) {
+              auto entry = LoadedDiskShaderResult{
+                  .shader_hash = shader_hash,
+                  .file_path = custom_shader.file_path,
+                  .removed = custom_shader.removed,
+                  .compilation_ok = custom_shader.IsCompilationOK(),
+                  .activated = false,
+              };
+              if (!custom_shader.removed && !custom_shader.IsCompilationOK()) {
+                entry.compilation_error = custom_shader.GetCompilationException().what();
+              }
+              load_results.push_back(std::move(entry));
+            }
+          } else {
+            setting_live_reload = false;
+            {
+              std::unique_lock device_lock(device_data->mutex);
+              load_results = LoadDiskShaders(device_data->device, device_data, true);
+            }
           }
-          result = BuildLoadLiveShadersResult(device_index, load_results);
+          result = BuildLoadLiveShadersResult(device_index, load_results, request->dry_run);
           break;
         }
         case PendingLiveShaderRequest::Operation::UNLOAD: {
           size_t reset_count = 0u;
           {
             std::unique_lock device_lock(device_data->mutex);
+            // Only the live files: a game mod's replacements share the same runtime map, so removing every entry
+            // would switch the mod's shaders off too. A shader the mod replaces goes back to the mod's version.
             for (auto& [shader_hash, shader_details] : device_data->shader_details) {
               (void)shader_hash;
-              if (shader_details.shader_source == ShaderDetails::ShaderSource::DISK_SHADER) {
-                shader_details.shader_source = ShaderDetails::ShaderSource::ORIGINAL_SHADER;
-                reset_count += 1u;
-              }
+              if (shader_details.shader_source != ShaderDetails::ShaderSource::DISK_SHADER) continue;
+              const auto fallback_source = (shader_details.addon_shader.empty()
+                                                ? ShaderDetails::ShaderSource::ORIGINAL_SHADER
+                                                : ShaderDetails::ShaderSource::ADDON_SHADER);
+              (void)SetShaderSource(device_data->device, &shader_details, fallback_source);
+              reset_count += 1u;
             }
-            renodx::utils::shader::RemoveRuntimeReplacements(device_data->device);
           }
           setting_live_reload = false;
           (void)renodx::utils::shader::compiler::watcher::CompileSync();
           result = BuildUnloadLiveShadersResult(device_index, reset_count);
+          break;
+        }
+        case PendingLiveShaderRequest::Operation::SET_SOURCE: {
+          {
+            std::shared_lock device_lock(device_data->mutex);
+            if (!device_data->shader_details.contains(request->shader_hash)) {
+              throw std::runtime_error(std::format(
+                  "Shader {} has not been seen on device #{}.",
+                  FormatShaderHash(request->shader_hash),
+                  device_index));
+            }
+          }
+          std::unique_lock device_lock(device_data->mutex);
+          const auto shader_details = device_data->shader_details.find(request->shader_hash);
+          if (shader_details == device_data->shader_details.end()) {
+            throw std::runtime_error(std::format(
+                "Shader {} has not been seen on device #{}.",
+                FormatShaderHash(request->shader_hash),
+                device_index));
+          }
+          auto& details = shader_details->second;
+          const auto previous_source = details.shader_source;
+          if (const auto error = SetShaderSource(device_data->device, &details, request->source); error.has_value()) {
+            throw std::runtime_error(error.value());
+          }
+          const auto* previous_name = ShaderDetails::SHADER_SOURCE_MCP_NAMES[static_cast<int>(previous_source)];
+          const auto* source_name = ShaderDetails::SHADER_SOURCE_MCP_NAMES[static_cast<int>(details.shader_source)];
+          result = ToolResult{
+              .text = std::format(
+                  "Shader {} on device #{} now draws from '{}' (was '{}') from its next bind.",
+                  FormatShaderHash(request->shader_hash),
+                  device_index,
+                  source_name,
+                  previous_name),
+              .structured_content = json{
+                  {"deviceIndex", device_index},
+                  {"shaderHash", FormatShaderHash(request->shader_hash)},
+                  {"source", source_name},
+                  {"previousSource", previous_name},
+                  {"addonReplacesShader", !details.addon_shader.empty()},
+                  {"hasLiveFile", details.HasCompiledDiskShader()},
+              },
+          };
+          break;
+        }
+        case PendingLiveShaderRequest::Operation::SET_BYPASS: {
+          std::unique_lock device_lock(device_data->mutex);
+          const auto shader_details = device_data->shader_details.find(request->shader_hash);
+          if (shader_details == device_data->shader_details.end()) {
+            throw std::runtime_error(std::format(
+                "Shader {} has not been seen on device #{}.",
+                FormatShaderHash(request->shader_hash),
+                device_index));
+          }
+          auto& details = shader_details->second;
+          const auto previous_bypass_draw = details.bypass_draw;
+          // The overlay's Draw button toggles and counts; change the count only when the value changes so both stay in step.
+          if (previous_bypass_draw != request->bypass_draw) {
+            details.bypass_draw = request->bypass_draw;
+            if (details.bypass_draw) {
+              skip_draw_count.fetch_add(1u, std::memory_order_relaxed);
+            } else {
+              skip_draw_count.fetch_sub(1u, std::memory_order_relaxed);
+            }
+          }
+          json bypassed_shaders = json::array();
+          for (const auto& [shader_hash, other_details] : device_data->shader_details) {
+            if (other_details.bypass_draw) {
+              bypassed_shaders.push_back(FormatShaderHash(shader_hash));
+            }
+          }
+          result = ToolResult{
+              .text = std::format(
+                  "Draws with shader {} on device #{} are {} (was {}). Bypassed shaders: {}.",
+                  FormatShaderHash(request->shader_hash),
+                  device_index,
+                  details.bypass_draw ? "skipped" : "drawn",
+                  previous_bypass_draw ? "skipped" : "drawn",
+                  bypassed_shaders.size()),
+              .structured_content = json{
+                  {"deviceIndex", device_index},
+                  {"shaderHash", FormatShaderHash(request->shader_hash)},
+                  {"bypassDraw", details.bypass_draw},
+                  {"previousBypassDraw", previous_bypass_draw},
+                  {"bypassedShaders", bypassed_shaders},
+              },
+          };
           break;
         }
         default:
@@ -3982,16 +6254,423 @@ void ProcessPendingLiveShaderRequests(
   }
 }
 
+// devkit_measure_tone_curve: the draw's first render target and the input it reads (inputSlot, or the first SRV of the
+// same size as that target, preferring a float one), plus the later commands that write either texture again.
+devkit_resource_analysis::DrawCurveViews ResolveDrawCurveViewsForMcp(
+    uint32_t device_index,
+    std::size_t draw_index,
+    std::optional<uint32_t> input_slot) {
+  std::shared_lock list_lock(device_data_list_mutex);
+  if (device_index >= device_data_list.size()) {
+    throw std::runtime_error(std::format("Device #{} is not available.", device_index));
+  }
+  auto* device_data = device_data_list[device_index];
+  std::shared_lock device_lock(device_data->mutex);
+  // A snapshot being recorded has cleared the list: its draws are a partial new frame, and so would be the later writers.
+  if (snapshot_device == device_data->device || snapshot_queued_device == device_data->device) {
+    throw std::runtime_error("A snapshot is queued or still capturing; measure once it has finished.");
+  }
+  const auto& draws = device_data->draw_details_list;
+  if (draw_index >= draws.size()) {
+    throw std::runtime_error(std::format("Draw #{} is not in the snapshot ({} commands); queue a snapshot first.", draw_index, draws.size()));
+  }
+  const auto& draw = draws[draw_index];
+  if (!draw.IsDraw() || draw.render_targets.empty()) {
+    throw std::runtime_error(std::format("Draw #{} is not a draw with a render target.", draw_index));
+  }
+  const auto& [output_slot, output] = *draw.render_targets.begin();
+  const auto& output_texture = output.resource_desc.texture;
+
+  const auto rendered_format = [](const ResourceViewDetails& details) {
+    return (details.clone_resource.handle != 0u ? details.clone_resource_desc.texture.format : details.resource_desc.texture.format);
+  };
+  const ResourceViewDetails* input = nullptr;
+  uint32_t found_slot = 0u;
+  for (const auto& [slot_space, details] : draw.srv_binds) {
+    const auto& [slot, space] = slot_space;
+    if (input_slot.has_value()) {
+      if (slot != input_slot.value()) continue;
+    } else {
+      // Depth buffers are read at the target's size too, but are not the colour the pass maps.
+      const bool same_size_colour = details.resource_desc.type == reshade::api::resource_type::texture_2d
+                                    && details.resource_desc.texture.width == output_texture.width
+                                    && details.resource_desc.texture.height == output_texture.height
+                                    && details.resource.handle != output.resource.handle
+                                    && !renodx::utils::bitwise::HasAnyFlag(details.resource_desc.usage, reshade::api::resource_usage::depth_stencil);
+      if (!same_size_colour) continue;
+      // The first same-size input, replaced by the first float one.
+      if (input != nullptr
+          && (!devkit_frame_overview::IsFloatFormat(rendered_format(details))
+              || devkit_frame_overview::IsFloatFormat(rendered_format(*input)))) continue;
+    }
+    input = &details;
+    found_slot = slot;
+    if (input_slot.has_value()) break;
+  }
+  if (input == nullptr) {
+    throw std::runtime_error(
+        input_slot.has_value()
+            ? std::format("Draw #{} binds no shader resource at slot {}.", draw_index, input_slot.value())
+            : std::format("Draw #{} reads no texture of its target's size ({}x{}); pass inputSlot.", draw_index, output_texture.width, output_texture.height));
+  }
+
+  devkit_resource_analysis::DrawCurveViews views = {
+      .input_view = input->resource_view,
+      .output_view = output.resource_view,
+      .input_slot = found_slot,
+  };
+  const auto writes = [](const DrawDetails& later, reshade::api::resource resource) {
+    if (later.copy_destination.handle == resource.handle) return true;
+    const auto targets_resource = [&](const auto& binds) {
+      return std::ranges::any_of(binds, [&](const auto& bind) {
+        const auto& [bind_slot, bind_details] = bind;
+        return bind_details.resource.handle == resource.handle;
+      });
+    };
+    return targets_resource(later.render_targets) || targets_resource(later.uav_binds);
+  };
+  for (auto later_index = draw_index + 1u; later_index < draws.size(); ++later_index) {
+    if (writes(draws[later_index], input->resource)) {
+      views.later_input_writers.push_back(later_index);
+    }
+    if (writes(draws[later_index], output.resource)) {
+      views.later_output_writers.push_back(later_index);
+    }
+  }
+  return views;
+}
+
+devkit_frame_overview::Input CollectFrameOverview(uint32_t device_index) {
+  std::shared_lock list_lock(device_data_list_mutex);
+  if (device_index >= device_data_list.size()) {
+    throw std::runtime_error(std::format("Device #{} is not available.", device_index));
+  }
+  auto* device_data = device_data_list[device_index];
+
+  std::shared_lock device_lock(device_data->mutex);
+  devkit_frame_overview::Input input = {
+      .snapshot_pending = (snapshot_device == device_data->device || snapshot_queued_device == device_data->device
+                           || device_data->completed_snapshot_id < device_data->snapshot_id),
+      .snapshot_id = device_data->snapshot_id,
+  };
+  if (device_data->primary_swapchain_desc.has_value()) {
+    input.swapchain_back_buffer = device_data->primary_swapchain_desc->back_buffer;
+  }
+  // Buffers and views without a tracked resource are left out: the overview follows textures from pass to pass.
+  const auto is_texture = [](const ResourceViewDetails& details) {
+    return details.resource.handle != 0u
+           && details.resource_desc.type != reshade::api::resource_type::buffer
+           && details.resource_desc.type != reshade::api::resource_type::unknown;
+  };
+  const auto add_textures = [&](const auto& binds, std::vector<devkit_frame_overview::TextureInfo>* textures) {
+    for (const auto& [slot, details] : binds) {
+      if (!is_texture(details)) continue;
+      textures->push_back(devkit_frame_overview::TextureInfo{
+          .resource_handle = details.resource.handle,
+          .view_handle = details.resource_view.handle,
+          .type = details.resource_desc.type,
+          .format = details.resource_desc.texture.format,
+          .original_format = details.original_format,
+          .width = details.resource_desc.texture.width,
+          .height = details.resource_desc.texture.height,
+          .depth_or_layers = details.resource_desc.texture.depth_or_layers,
+          .is_swapchain = details.is_swapchain,
+          .is_upgraded = details.is_res_upgraded,
+          .clone_active = details.is_res_cloned,
+          .clone_format = (details.clone_resource.handle != 0u
+                               ? std::optional<reshade::api::format>(details.clone_resource_desc.texture.format)
+                               : std::nullopt),
+      });
+    }
+  };
+  // Copy rows only record resource handles; they are described after the locks are released.
+  struct CopyRow {
+    size_t command_index = 0u;
+    reshade::api::resource source = {0u};
+    reshade::api::resource destination = {0u};
+  };
+  std::vector<CopyRow> copy_rows;
+  // Only D3D12/Vulkan record a submission order; on the other APIs the list is in issue order already.
+  const auto records_submission_order = SupportsSnapshotSubmissionOrder(device_data->device->get_api());
+  input.commands.reserve(device_data->draw_details_list.size());
+  for (size_t draw_index = 0; draw_index < device_data->draw_details_list.size(); ++draw_index) {
+    const auto& draw_details = device_data->draw_details_list[draw_index];
+    devkit_frame_overview::Command command = {
+        .draw_index = draw_index,
+        .cmd_list_handle = draw_details.cmd_list_handle,
+        .cmd_list_draw_index = draw_details.cmd_list_draw_index,
+        .cmd_list_recording = draw_details.cmd_list_recording,
+        .order_unknown = (records_submission_order && draw_details.HasUnknownSubmissionOrder()),
+    };
+    auto shader_stage = reshade::api::pipeline_stage::pixel_shader;
+    if (draw_details.IsDraw()) {
+      add_textures(draw_details.render_targets, &command.targets);
+      add_textures(draw_details.srv_binds, &command.inputs);
+      command.blend_known = draw_details.blend_desc.has_value();
+      if (command.blend_known) {
+        for (const auto& [rtv_index, details] : draw_details.render_targets) {
+          if (rtv_index < 8u && is_texture(details) && draw_details.blend_desc->blend_enable[rtv_index]) {
+            command.blend_enabled = true;
+          }
+        }
+      }
+    } else if (draw_details.IsDispatch()) {
+      command.kind = devkit_frame_overview::CommandKind::DISPATCH;
+      shader_stage = reshade::api::pipeline_stage::compute_shader;
+      add_textures(draw_details.uav_binds, &command.targets);
+      add_textures(draw_details.srv_binds, &command.inputs);
+    } else if (draw_details.draw_method == DrawDetails::DrawMethods::COPY
+               || draw_details.draw_method == DrawDetails::DrawMethods::RESOLVE) {
+      command.kind = (draw_details.draw_method == DrawDetails::DrawMethods::RESOLVE
+                          ? devkit_frame_overview::CommandKind::RESOLVE
+                          : devkit_frame_overview::CommandKind::COPY);
+      copy_rows.push_back(CopyRow{
+          .command_index = input.commands.size(),
+          .source = draw_details.copy_source,
+          .destination = draw_details.copy_destination,
+      });
+    } else {
+      continue;
+    }
+    // A pipeline bind records the first stage it was found at (a combined D3D12/Vulkan/OpenGL pipeline is recorded
+    // as its vertex stage), so the stage of each hash comes from the tracked shader itself. Copies have no shaders.
+    for (const auto& pipeline_bind : draw_details.pipeline_binds) {
+      for (const uint32_t shader_hash : pipeline_bind.shader_hashes) {
+        const bool is_replaced = std::ranges::find(pipeline_bind.replaced_shader_hashes, shader_hash)
+                                 != pipeline_bind.replaced_shader_hashes.end();
+        if (const auto existing = std::ranges::find_if(
+                command.shaders,
+                [shader_hash](const devkit_frame_overview::ShaderInfo& shader) {
+                  return shader.hash == shader_hash;
+                });
+            existing != command.shaders.end()) {
+          existing->replaced = existing->replaced || is_replaced;
+        } else {
+          command.shaders.push_back(devkit_frame_overview::ShaderInfo{
+              .hash = shader_hash,
+              .replaced = is_replaced,
+          });
+        }
+      }
+      if (command.shader_hash == 0u) {
+        const auto stage_hash = std::ranges::find_if(pipeline_bind.shader_hashes, [&](uint32_t shader_hash) {
+          const auto shader_details = device_data->shader_details.find(shader_hash);
+          return shader_details != device_data->shader_details.end()
+                 && renodx::utils::bitwise::HasAnyFlag(shader_details->second.shader_type, shader_stage);
+        });
+        if (stage_hash != pipeline_bind.shader_hashes.end()) {
+          command.shader_hash = *stage_hash;
+          command.shader_replaced = std::ranges::find(pipeline_bind.replaced_shader_hashes, *stage_hash)
+                                    != pipeline_bind.replaced_shader_hashes.end();
+        }
+      }
+    }
+    input.commands.push_back(std::move(command));
+  }
+  device_lock.unlock();
+  list_lock.unlock();
+
+  // Described from the tracker's current entry for the handle: a texture destroyed since the snapshot is left out,
+  // and a handle reused since then describes the new resource.
+  const auto describe_resource = [](reshade::api::resource resource, std::vector<devkit_frame_overview::TextureInfo>* textures) {
+    if (resource.handle == 0u) return;
+    renodx::utils::resource::GetLiveResourceInfo(resource, [&](const renodx::utils::resource::ResourceInfo& resource_info) {
+      if (resource_info.desc.type == reshade::api::resource_type::buffer
+          || resource_info.desc.type == reshade::api::resource_type::unknown) return;
+      textures->push_back(devkit_frame_overview::TextureInfo{
+          .resource_handle = resource.handle,
+          .type = resource_info.desc.type,
+          .format = resource_info.desc.texture.format,
+          .original_format = (resource_info.upgraded ? resource_info.fallback_desc.texture.format : resource_info.desc.texture.format),
+          .width = resource_info.desc.texture.width,
+          .height = resource_info.desc.texture.height,
+          .depth_or_layers = resource_info.desc.texture.depth_or_layers,
+          .is_swapchain = resource_info.is_swap_chain,
+          .is_upgraded = resource_info.upgraded,
+          .clone_active = resource_info.clone_enabled,
+          .clone_format = (resource_info.clone.handle != 0u
+                               ? std::optional<reshade::api::format>(resource_info.clone_desc.texture.format)
+                               : std::nullopt),
+      });
+    });
+  };
+  for (const auto& copy_row : copy_rows) {
+    auto& command = input.commands[copy_row.command_index];
+    describe_resource(copy_row.destination, &command.targets);
+    describe_resource(copy_row.source, &command.inputs);
+  }
+  return input;
+}
+
+devkit_constant_diff::BaselineStore constant_diff_baseline_store;
+
+[[nodiscard]] devkit_constant_diff::CapturedDrawConstants CaptureDrawConstantsForMcp(
+    uint32_t device_index,
+    std::optional<size_t> draw_index,
+    std::optional<uint32_t> shader_hash) {
+  std::shared_lock list_lock(device_data_list_mutex);
+  if (device_index >= device_data_list.size()) {
+    throw std::runtime_error(std::format("Device #{} is not available.", device_index));
+  }
+  auto* device_data = device_data_list[device_index];
+
+  std::shared_lock device_lock(device_data->mutex);
+  if (device_data->draw_details_list.empty()) {
+    throw std::runtime_error(std::format(
+        "Device #{} has no captured draws in the current snapshot. Queue a snapshot with devkit_queue_snapshot first.",
+        device_index));
+  }
+
+  size_t resolved_draw_index = 0u;
+  if (draw_index.has_value()) {
+    if (*draw_index >= device_data->draw_details_list.size()) {
+      throw std::runtime_error(std::format("drawIndex {} is out of range.", *draw_index));
+    }
+    resolved_draw_index = *draw_index;
+  } else if (shader_hash.has_value()) {
+    bool found = false;
+    for (size_t idx = 0u; idx < device_data->draw_details_list.size(); ++idx) {
+      const auto& candidate = device_data->draw_details_list[idx];
+      for (const auto& pipeline_bind : candidate.pipeline_binds) {
+        if (std::ranges::find(pipeline_bind.shader_hashes, *shader_hash) != pipeline_bind.shader_hashes.end()) {
+          resolved_draw_index = idx;
+          found = true;
+          break;
+        }
+      }
+      if (found) break;
+    }
+    if (!found) {
+      throw std::runtime_error(std::format(
+          "No draw in device #{}'s current snapshot uses shader {}.",
+          device_index,
+          FormatShaderHash(*shader_hash)));
+    }
+  } else {
+    throw std::runtime_error("Specify drawIndex or shaderHash to select a draw.");
+  }
+
+  const auto& draw_details = device_data->draw_details_list[resolved_draw_index];
+  std::set<uint32_t> unique_shaders;
+  for (const auto& pipeline_bind : draw_details.pipeline_binds) {
+    unique_shaders.insert(pipeline_bind.shader_hashes.begin(), pipeline_bind.shader_hashes.end());
+  }
+
+  std::string values_source;
+  switch (draw_details.constant_buffer_values_source) {
+    case DrawDetails::ConstantBufferValuesSource::UNSUPPORTED_API:
+      values_source = "unsupported_api";
+      break;
+    case DrawDetails::ConstantBufferValuesSource::CPU_MAPPED:
+      values_source = "cpu_mapped";
+      break;
+    case DrawDetails::ConstantBufferValuesSource::GPU_COPY:
+      values_source = "gpu_copy";
+      break;
+    case DrawDetails::ConstantBufferValuesSource::CPU_CACHE:
+      values_source = "cpu_cache";
+      break;
+  }
+
+  const auto collect_variables = [](
+                                     const std::shared_ptr<const std::vector<ConstantVariable>>& variables,
+                                     const ConstantVariableSource& source) {
+    std::vector<devkit_constant_diff::ReflectedVariable> reflected;
+    if (variables == nullptr) return reflected;
+    for (const auto& variable : *variables) {
+      if (variable.register_set != source.register_set
+          || variable.slot != source.slot
+          || variable.space != source.space) {
+        continue;
+      }
+      const uint32_t size_bytes = (variable.word_count == UINT32_MAX || variable.word_count > (UINT32_MAX / 4u))
+                                      ? UINT32_MAX
+                                      : (variable.word_count * 4u);
+      reflected.push_back(devkit_constant_diff::ReflectedVariable{
+          .name = variable.name,
+          .offset = variable.first_word * 4u,
+          .size = size_bytes,
+      });
+    }
+    return reflected;
+  };
+
+  devkit_constant_diff::CapturedDrawConstants captured = {
+      .device_index = device_index,
+      .draw_index = resolved_draw_index,
+      .shader_hashes = std::vector<uint32_t>(unique_shaders.begin(), unique_shaders.end()),
+      .values_source = std::move(values_source),
+  };
+
+  captured.constant_buffers.reserve(draw_details.constants.size());
+  for (const auto& [slot_space, buffer_range] : draw_details.constants) {
+    if (buffer_range.buffer.handle == 0u) continue;
+    const auto& [slot, space] = slot_space;
+    std::vector<uint8_t> bytes;
+    if (const auto bytes_it = draw_details.constant_buffer_bytes.find(slot_space);
+        bytes_it != draw_details.constant_buffer_bytes.end() && bytes_it->second.has_value()) {
+      bytes = bytes_it->second.value();
+    }
+    captured.constant_buffers.push_back(devkit_constant_diff::CapturedConstantBuffer{
+        .slot = slot,
+        .space = space,
+        .bytes = std::move(bytes),
+        .variables = collect_variables(
+            draw_details.constant_variables,
+            {.register_set = ConstantVariable::RegisterSet::CONSTANT_BUFFER, .slot = slot, .space = space}),
+    });
+  }
+
+  captured.push_constants.reserve(draw_details.push_constants.size());
+  for (const auto& [push_constant_key, pushed] : draw_details.push_constants) {
+    const auto& [layout_handle, layout_param, stages, gl_program] = push_constant_key;
+    (void)layout_handle;
+    (void)gl_program;
+    std::vector<devkit_constant_diff::ReflectedVariable> variables;
+    if (pushed.named_by.has_value()) {
+      const auto& source_variables = (stages == reshade::api::shader_stage::vertex
+                                          ? draw_details.vertex_constant_variables
+                                          : draw_details.constant_variables);
+      variables = collect_variables(source_variables, pushed.named_by.value());
+    }
+    captured.push_constants.push_back(devkit_constant_diff::CapturedPushConstants{
+        .layout_index = layout_param,
+        .offset_dwords = pushed.first_written,
+        .values = pushed.values,
+        .variables = std::move(variables),
+    });
+  }
+
+  return captured;
+}
+
 [[nodiscard]] devkit_snapshot_tools::ToolContext BuildSnapshotToolsContext() {
   return devkit_snapshot_tools::ToolContext{
       .get_device_count = []() {
         std::shared_lock list_lock(device_data_list_mutex);
         return device_data_list.size(); },
       .get_selected_device_index = []() { return device_data_index.load(std::memory_order_relaxed); },
-      .set_selected_device_index = [](uint32_t device_index) { device_data_index.store(device_index, std::memory_order_relaxed); },
+      // The selected device stays a game device: tools without deviceIndex, the overlay and the Device Proxy output window
+      // follow it.
+      .set_selected_device_index = [](uint32_t device_index) {
+        std::shared_lock list_lock(device_data_list_mutex);
+        if (device_index < device_data_list.size() && device_data_list[device_index]->is_display_proxy) {
+          throw std::runtime_error(std::format(
+              "Device #{} is the Display Proxy's device and cannot be selected; pass deviceIndex to the measuring tools instead.",
+              device_index));
+        }
+        device_data_index.store(device_index, std::memory_order_relaxed); },
       .get_pipe_name = []() { return NarrowAscii(devkit_mcp_session.server.GetPipeName()); },
       .is_connected = []() { return devkit_mcp_session.server.IsConnected(); },
-      .has_active_snapshot = []() { return snapshot_device != nullptr; },
+      .has_active_snapshot = []() {
+        if (snapshot_device != nullptr) return true;
+        // A snapshot that has not completed yet (a Vulkan one until its constant buffer readback) is still being
+        // finished, as each device reports.
+        std::shared_lock list_lock(device_data_list_mutex);
+        return std::ranges::any_of(device_data_list, [](DeviceData* device_data) {
+          std::shared_lock device_lock(device_data->mutex);
+          return device_data->completed_snapshot_id < device_data->snapshot_id;
+        }); },
       .has_queued_snapshot = []() { return snapshot_queued_device != nullptr; },
       .is_snapshot_active = [](uint32_t device_index) {
         std::shared_lock list_lock(device_data_list_mutex);
@@ -4001,6 +6680,20 @@ void ProcessPendingLiveShaderRequests(
         std::shared_lock list_lock(device_data_list_mutex);
         if (device_index >= device_data_list.size()) return false;
         return snapshot_queued_device == device_data_list[device_index]->device; },
+      .is_stopping = []() { return devkit_mcp_session.stop_requested.load(); },
+      .get_snapshot_completion = [](uint32_t device_index) -> std::optional<devkit_snapshot_tools::SnapshotCompletion> {
+        std::shared_lock list_lock(device_data_list_mutex);
+        if (device_index >= device_data_list.size()) return std::nullopt;
+        auto* device_data = device_data_list[device_index];
+        std::shared_lock device_lock(device_data->mutex);
+        return devkit_snapshot_tools::SnapshotCompletion{
+            .device_handle = reinterpret_cast<std::uintptr_t>(device_data->device),
+            .completed_snapshot_id = device_data->completed_snapshot_id,
+            .snapshot_id = device_data->snapshot_id,
+            .queued = snapshot_queued_device == device_data->device,
+            .active = snapshot_device == device_data->device,
+            .finishing = (snapshot_device != device_data->device && device_data->completed_snapshot_id < device_data->snapshot_id),
+        }; },
       .build_device_summary = [](uint32_t device_index, bool is_selected) {
         std::shared_lock list_lock(device_data_list_mutex);
         if (device_index >= device_data_list.size()) {
@@ -4049,10 +6742,10 @@ void ProcessPendingLiveShaderRequests(
         std::vector<devkit_draw_summary::DrawSummary> draws;
         draws.reserve(device_data->draw_details_list.size());
         for (size_t index = 0; index < device_data->draw_details_list.size(); ++index) {
-          draws.push_back(BuildDrawSummary(index, device_data->draw_details_list[index], false));
+          draws.push_back(BuildDrawSummary(index, device_data->draw_details_list[index], false, false));
         }
         return draws; },
-      .get_draw = [](uint32_t device_index, uint32_t draw_index) {
+      .get_draw = [](uint32_t device_index, uint32_t draw_index, bool include_constant_values) {
         std::shared_lock list_lock(device_data_list_mutex);
         if (device_index >= device_data_list.size()) {
           throw std::runtime_error(std::format("Device #{} is not available.", device_index));
@@ -4064,7 +6757,7 @@ void ProcessPendingLiveShaderRequests(
           throw std::runtime_error(std::format("drawIndex {} is out of range.", draw_index));
         }
 
-        return BuildDrawSummary(draw_index, device_data->draw_details_list[draw_index], true); },
+        return BuildDrawSummary(draw_index, device_data->draw_details_list[draw_index], true, include_constant_values); },
       .build_snapshot_summary = [](uint32_t device_index) {
         std::shared_lock list_lock(device_data_list_mutex);
         if (device_index >= device_data_list.size()) {
@@ -4077,7 +6770,7 @@ void ProcessPendingLiveShaderRequests(
         return renodx::addons::devkit::mcp::snapshot_summary::SnapshotSummary{
             .device_index = device_index,
             .snapshot_queued = snapshot_queued_device == device,
-            .snapshot_active = snapshot_device == device,
+            .snapshot_active = (snapshot_device == device || device_data->completed_snapshot_id < device_data->snapshot_id),
             .captured_draws = device_data->draw_details_list.size(),
             .tracked_shaders = device_data->shader_details.size(),
             .resource_usage_entries = device_data->resource_usage_by_handle.size(),
@@ -4096,6 +6789,14 @@ void ProcessPendingLiveShaderRequests(
           };
         }
         auto* device_data = device_data_list[device_index];
+        if (device_data->is_display_proxy) {
+          const auto error = std::format("Device #{} is the Display Proxy's device, which takes no snapshots; snapshot the game's device.", device_index);
+          return ToolResult{
+              .text = error,
+              .structured_content = json{{"error", error}},
+              .is_error = true,
+          };
+        }
 
         auto* device = device_data->device;
         reshade::api::device* active_snapshot_device = snapshot_device;
@@ -4152,37 +6853,770 @@ void ProcessPendingLiveShaderRequests(
                 {"traceQueued", snapshot_trace_with_snapshot.load()},
             },
         }; },
+      .list_replacements = [](uint32_t device_index) {
+        std::shared_lock list_lock(device_data_list_mutex);
+        if (device_index >= device_data_list.size()) {
+          throw std::runtime_error(std::format("Device #{} is not available.", device_index));
+        }
+        auto* device_data = device_data_list[device_index];
+
+        // Ordered by hash so that repeated calls list the replacements in the same order.
+        std::map<uint32_t, devkit_shader_summary::ReplacementSummary> replacements;
+        renodx::utils::shader::ForEachCompileTimeReplacement(device_data->device, [&](uint32_t shader_hash, std::span<const uint8_t> /*bytecode*/) {
+          replacements[shader_hash].compile_time = true;
+        });
+        renodx::utils::shader::ForEachRuntimeReplacement(device_data->device, [&](uint32_t shader_hash, std::span<const uint8_t> /*bytecode*/) {
+          replacements[shader_hash].runtime = true;
+        });
+
+        std::shared_lock device_lock(device_data->mutex);
+        devkit_shader_summary::ReplacementListSummary result = {
+            .captured_draws = device_data->draw_details_list.size(),
+            .snapshot_pending = (snapshot_device == device_data->device || snapshot_queued_device == device_data->device
+                                 || device_data->completed_snapshot_id < device_data->snapshot_id),
+        };
+        for (const auto& draw_details : device_data->draw_details_list) {
+          for (const auto& pipeline_bind : draw_details.pipeline_binds) {
+            for (const auto shader_hash : pipeline_bind.shader_hashes) {
+              const auto replacement_entry = replacements.find(shader_hash);
+              if (replacement_entry == replacements.end()) continue;
+              auto& replacement = replacement_entry->second;
+              ++replacement.snapshot_draws;
+              if (std::ranges::find(pipeline_bind.replaced_shader_hashes, shader_hash) != pipeline_bind.replaced_shader_hashes.end()) {
+                ++replacement.snapshot_draws_replaced;
+              }
+            }
+          }
+        }
+
+        result.replacements.reserve(replacements.size());
+        for (auto& [shader_hash, replacement] : replacements) {
+          replacement.hash = FormatShaderHash(shader_hash);
+          replacement.hash_value = shader_hash;
+          if (const auto shader_details = device_data->shader_details.find(shader_hash);
+              shader_details != device_data->shader_details.end()) {
+            replacement.stage = StreamToString(shader_details->second.shader_type);
+          }
+          result.replacements.push_back(std::move(replacement));
+        }
+        return result; },
+      .collect_frame_overview = CollectFrameOverview,
   };
+}
+
+[[nodiscard]] devkit_shader_similarity::FingerprintCollection CollectShaderFingerprintsForMcp(
+    uint32_t device_index,
+    uint32_t target_shader_hash) {
+  std::shared_lock list_lock(device_data_list_mutex);
+  if (device_index >= device_data_list.size()) {
+    throw std::runtime_error(std::format("Device #{} is not available.", device_index));
+  }
+  auto* device_data = device_data_list[device_index];
+
+  std::unique_lock device_lock(device_data->mutex);
+  const auto target_it = device_data->shader_details.find(target_shader_hash);
+  if (target_it == device_data->shader_details.end()) {
+    throw std::runtime_error(std::format("Shader {} is not tracked on device #{}.", FormatShaderHash(target_shader_hash), device_index));
+  }
+
+  // Ensure the target shader has reflection/disassembly populated even if it wasn't drawn in a snapshot.
+  GetResourceBindsForShaderDetails(device_data->device, device_data, &target_it->second);
+
+  auto stage_to_short_type = [](reshade::api::pipeline_stage stage) -> std::string {
+    switch (stage) {
+      case reshade::api::pipeline_stage::vertex_shader:        return "vertex";
+      case reshade::api::pipeline_stage::pixel_shader:         return "pixel";
+      case reshade::api::pipeline_stage::compute_shader:       return "compute";
+      case reshade::api::pipeline_stage::hull_shader:          return "hull";
+      case reshade::api::pipeline_stage::domain_shader:        return "domain";
+      case reshade::api::pipeline_stage::geometry_shader:      return "geometry";
+      case reshade::api::pipeline_stage::amplification_shader: return "amplification";
+      case reshade::api::pipeline_stage::mesh_shader:          return "mesh";
+      default:                                                 return "";
+    }
+  };
+
+  auto resource_type_tag = [](reshade::api::resource_type type) -> std::string_view {
+    switch (type) {
+      case reshade::api::resource_type::texture_1d: return "tex1d";
+      case reshade::api::resource_type::texture_2d: return "tex2d";
+      case reshade::api::resource_type::texture_3d: return "tex3d";
+      case reshade::api::resource_type::buffer:     return "buf";
+      default:                                      return "";
+    }
+  };
+
+  auto build_fingerprint = [&](uint32_t shader_hash, const ShaderDetails& details) -> devkit_shader_similarity::ShaderFingerprint {
+    devkit_shader_similarity::ShaderFingerprint fp = {
+        .shader_hash = shader_hash,
+        .shader_type = stage_to_short_type(details.shader_type),
+        .is_replaced = !details.addon_shader.empty() || details.HasCompiledDiskShader(),
+    };
+
+    std::map<std::pair<uint32_t, uint32_t>, std::string_view> srv_dim_by_slot;
+    std::map<std::pair<uint32_t, uint32_t>, std::string_view> uav_dim_by_slot;
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> draw_cbuffer_sizes;
+
+    if (const auto draw_it = device_data->shader_draw_indexes.find(shader_hash);
+        draw_it != device_data->shader_draw_indexes.end()) {
+      fp.draw_count = static_cast<uint32_t>(draw_it->second.size());
+      for (const uint32_t draw_index : draw_it->second) {
+        if (draw_index >= device_data->draw_details_list.size()) continue;
+        const auto& draw = device_data->draw_details_list[draw_index];
+
+        if (fp.primary_rt_width == 0u && !draw.render_targets.empty()) {
+          const auto& rt_desc = draw.render_targets.begin()->second.resource_desc;
+          fp.primary_rt_width = rt_desc.texture.width;
+          fp.primary_rt_height = rt_desc.texture.height;
+        }
+
+        for (const auto& [slot_space, view_details] : draw.srv_binds) {
+          if (details.resource_binds.has_value()
+              && !IsResourceBindUsedByShader(details.resource_binds, ResourceBind::BindType::SRV, slot_space.first, slot_space.second)) {
+            continue;
+          }
+          if (view_details.resource_desc.type == reshade::api::resource_type::texture_3d) {
+            fp.uses_3d_lut = true;
+          }
+          if (const auto tag = resource_type_tag(view_details.resource_desc.type); !tag.empty()) {
+            srv_dim_by_slot.try_emplace(slot_space, tag);
+          }
+        }
+
+        for (const auto& [slot_space, view_details] : draw.uav_binds) {
+          if (details.resource_binds.has_value()
+              && !IsResourceBindUsedByShader(details.resource_binds, ResourceBind::BindType::UAV, slot_space.first, slot_space.second)) {
+            continue;
+          }
+          if (const auto tag = resource_type_tag(view_details.resource_desc.type); !tag.empty()) {
+            uav_dim_by_slot.try_emplace(slot_space, tag);
+          }
+        }
+
+        for (const auto& [slot_space, range] : draw.constants) {
+          if (details.resource_binds.has_value()
+              && !IsResourceBindUsedByShader(details.resource_binds, ResourceBind::BindType::CBV, slot_space.first, slot_space.second)) {
+            continue;
+          }
+          if (range.size != UINT64_MAX && range.size > 0u) {
+            const auto clamped_size = static_cast<uint32_t>(std::min<uint64_t>(range.size, UINT32_MAX));
+            draw_cbuffer_sizes.try_emplace(slot_space, clamped_size);
+          } else {
+            draw_cbuffer_sizes.try_emplace(slot_space, 0u);
+          }
+        }
+      }
+    }
+
+    auto format_slot = [](std::string_view prefix, uint32_t slot, uint32_t space, std::string_view dim_tag) -> std::string {
+      std::string label = (space == 0u)
+                              ? std::format("{}{}", prefix, slot)
+                              : std::format("{}{}_s{}", prefix, slot, space);
+      if (!dim_tag.empty()) {
+        label.push_back(':');
+        label.append(dim_tag);
+      }
+      return label;
+    };
+
+    if (details.resource_binds.has_value()) {
+      for (const auto& bind : *details.resource_binds) {
+        const auto key = std::make_pair(bind.slot, bind.space);
+        switch (bind.type) {
+          case ResourceBind::BindType::SRV: {
+            const auto dim_it = srv_dim_by_slot.find(key);
+            fp.resource_binds.push_back(format_slot("t", bind.slot, bind.space, dim_it != srv_dim_by_slot.end() ? dim_it->second : ""));
+            break;
+          }
+          case ResourceBind::BindType::UAV: {
+            const auto dim_it = uav_dim_by_slot.find(key);
+            fp.resource_binds.push_back(format_slot("u", bind.slot, bind.space, dim_it != uav_dim_by_slot.end() ? dim_it->second : ""));
+            break;
+          }
+          case ResourceBind::BindType::CBV: {
+            fp.resource_binds.push_back(format_slot("cb", bind.slot, bind.space, ""));
+            break;
+          }
+          default:
+            break;
+        }
+      }
+    } else {
+      for (const auto& [slot_space, dim_tag] : srv_dim_by_slot) {
+        fp.resource_binds.push_back(format_slot("t", slot_space.first, slot_space.second, dim_tag));
+      }
+      for (const auto& [slot_space, dim_tag] : uav_dim_by_slot) {
+        fp.resource_binds.push_back(format_slot("u", slot_space.first, slot_space.second, dim_tag));
+      }
+      for (const auto& [slot_space, size] : draw_cbuffer_sizes) {
+        (void)size;
+        fp.resource_binds.push_back(format_slot("cb", slot_space.first, slot_space.second, ""));
+      }
+    }
+    std::ranges::sort(fp.resource_binds);
+    fp.resource_binds.erase(std::ranges::unique(fp.resource_binds).begin(), fp.resource_binds.end());
+
+    if (details.constant_variables != nullptr && !details.constant_variables->empty()) {
+      std::map<std::pair<uint32_t, uint32_t>, uint32_t> reflected_sizes;
+      for (const auto& var : *details.constant_variables) {
+        if (var.register_set != ConstantVariable::RegisterSet::CONSTANT_BUFFER) continue;
+        const uint64_t end_bytes = (static_cast<uint64_t>(var.first_word) + var.word_count) * 4u;
+        const auto clamped_bytes = static_cast<uint32_t>(std::min<uint64_t>(end_bytes, UINT32_MAX));
+        const auto key = std::make_pair(var.slot, var.space);
+        auto& max_bytes = reflected_sizes[key];
+        if (clamped_bytes > max_bytes) {
+          max_bytes = clamped_bytes;
+        }
+      }
+      for (const auto& [slot_space, byte_size] : reflected_sizes) {
+        (void)slot_space;
+        fp.cbuffer_sizes.push_back(byte_size);
+      }
+    }
+    if (fp.cbuffer_sizes.empty() && !draw_cbuffer_sizes.empty()) {
+      for (const auto& [slot_space, byte_size] : draw_cbuffer_sizes) {
+        fp.cbuffer_sizes.push_back(byte_size > 0u ? byte_size : slot_space.first);
+      }
+    }
+    if (fp.cbuffer_sizes.empty() && details.resource_binds.has_value()) {
+      for (const auto& bind : *details.resource_binds) {
+        if (bind.type == ResourceBind::BindType::CBV) {
+          fp.cbuffer_sizes.push_back(bind.slot);
+        }
+      }
+    }
+
+    if (std::holds_alternative<std::string>(details.disassembly)) {
+      devkit_shader_similarity::AnalyzeShaderTextFeatures(std::get<std::string>(details.disassembly), &fp);
+    }
+    if (std::holds_alternative<std::string>(details.decompilation)) {
+      devkit_shader_similarity::AnalyzeShaderTextFeatures(std::get<std::string>(details.decompilation), &fp);
+    }
+
+    return fp;
+  };
+
+  devkit_shader_similarity::FingerprintCollection collection = {
+      .target = build_fingerprint(target_shader_hash, target_it->second),
+  };
+  collection.candidates.reserve(device_data->shader_details.size());
+  for (const auto& [shader_hash, details] : device_data->shader_details) {
+    if (shader_hash == target_shader_hash) continue;
+    collection.candidates.push_back(build_fingerprint(shader_hash, details));
+  }
+  return collection;
+}
+
+[[nodiscard]] devkit_swapchain_info::SwapchainTelemetry BuildSwapchainTelemetryForMcp(uint32_t device_index) {
+  std::string api;
+  bool is_display_proxy = false;
+  std::optional<DeviceData::SwapchainNativeState> native_state = std::nullopt;
+  std::optional<reshade::api::swapchain_desc> fallback_desc = std::nullopt;
+  HWND fallback_hwnd = nullptr;
+  bool fallback_is_flip = false;
+
+  devkit_swapchain_info::DeviceProxyStatus proxy_status = {
+      .active = IsSharedDeviceProxyActive(),
+  };
+
+  {
+    std::shared_lock list_lock(device_data_list_mutex);
+    if (device_index >= device_data_list.size()) {
+      throw std::runtime_error(std::format("Device #{} is not available.", device_index));
+    }
+    auto* device_data = device_data_list[device_index];
+    {
+      std::shared_lock device_lock(device_data->mutex);
+      api = StreamToString(device_data->device->get_api());
+      is_display_proxy = device_data->is_display_proxy;
+      proxy_status.is_proxy_device = is_display_proxy;
+
+      if (device_data->primary_telemetry_swapchain != nullptr) {
+        if (const auto state_it = device_data->swapchain_native_states.find(device_data->primary_telemetry_swapchain);
+            state_it != device_data->swapchain_native_states.end()) {
+          native_state = state_it->second;
+        }
+      }
+      if (!native_state.has_value() && !device_data->swapchain_native_states.empty()) {
+        native_state = device_data->swapchain_native_states.begin()->second;
+      }
+      fallback_desc = device_data->primary_swapchain_desc;
+      fallback_hwnd = device_data->primary_swapchain_hwnd;
+      fallback_is_flip = device_data->primary_swapchain_is_flip;
+    }
+
+    // Collect Device Proxy device info while list_lock is held (device_data->mutex was already released).
+    for (std::size_t idx = 0u; idx < device_data_list.size(); ++idx) {
+      auto* candidate = device_data_list[idx];
+      if (!candidate->is_display_proxy) continue;
+      proxy_status.proxy_device_index = static_cast<std::uint32_t>(idx);
+      std::shared_lock proxy_lock(candidate->mutex);
+      const DeviceData::SwapchainNativeState* proxy_state = nullptr;
+      if (candidate->primary_telemetry_swapchain != nullptr) {
+        if (const auto it = candidate->swapchain_native_states.find(candidate->primary_telemetry_swapchain);
+            it != candidate->swapchain_native_states.end()) {
+          proxy_state = &it->second;
+        }
+      }
+      if (proxy_state == nullptr && !candidate->swapchain_native_states.empty()) {
+        proxy_state = &candidate->swapchain_native_states.begin()->second;
+      }
+      if (proxy_state != nullptr) {
+        proxy_status.proxy_back_buffer_format = StreamToString(proxy_state->format);
+        if (proxy_state->tracked_set_color_space.has_value()) {
+          proxy_status.proxy_color_space = devkit_swapchain_info::internal::FormatDxgiColorSpace(
+              proxy_state->tracked_set_color_space.value());
+        } else if (const auto mapped = devkit_swapchain_info::internal::MapReshadeToDxgiColorSpace(proxy_state->reshade_color_space);
+                   mapped.has_value()) {
+          proxy_status.proxy_color_space = devkit_swapchain_info::internal::FormatDxgiColorSpace(mapped.value());
+        } else {
+          proxy_status.proxy_color_space = StreamToString(proxy_state->reshade_color_space);
+        }
+      } else if (!candidate->display_proxy_back_buffer_views.empty()) {
+        const auto& views = candidate->display_proxy_back_buffer_views.begin()->second;
+        if (!views.empty()) {
+          proxy_status.proxy_back_buffer_format = StreamToString(views.front().back_buffer_desc.texture.format);
+        }
+      }
+      break;
+    }
+  }
+
+  std::optional<reshade::api::color_space> proxy_target_color_space = std::nullopt;
+  if (const auto* shared_data = renodx::utils::device_proxy::shared.data;
+      shared_data != nullptr && (proxy_status.active || is_display_proxy)) {
+    const auto target_cs = shared_data->target_color_space.load(std::memory_order_relaxed);
+    proxy_target_color_space = target_cs;
+    proxy_status.target_format = StreamToString(shared_data->target_format.load(std::memory_order_relaxed));
+    proxy_status.target_color_space = StreamToString(target_cs);
+    proxy_status.intermediate_format = StreamToString(shared_data->target_intermediate_format.load(std::memory_order_relaxed));
+  }
+
+  devkit_swapchain_info::SwapchainTelemetry telemetry = {
+      .device_index = device_index,
+      .api = std::move(api),
+      .is_display_proxy = is_display_proxy,
+      .reshade_color_space = StreamToString(reshade::api::color_space::unknown),
+      .dxgi_color_space = "unknown",
+      .device_proxy = std::move(proxy_status),
+  };
+
+  HWND query_hwnd = nullptr;
+  if (native_state.has_value()) {
+    const auto& state = native_state.value();
+    telemetry.has_swapchain = true;
+    telemetry.swapchain_handle = FormatHandle(state.swapchain_handle);
+    query_hwnd = state.hwnd;
+    if (state.hwnd != nullptr) {
+      telemetry.window_handle = FormatPointer(state.hwnd);
+    }
+    telemetry.format = StreamToString(state.format);
+    if (state.dxgi_format.has_value()) {
+      telemetry.dxgi_format = StreamToString(state.dxgi_format.value());
+    }
+    telemetry.width = state.width;
+    telemetry.height = state.height;
+    telemetry.buffer_count = state.buffer_count;
+    telemetry.flags = state.flags;
+    telemetry.is_flip = state.is_flip;
+    if (state.dxgi_swap_effect.has_value()) {
+      telemetry.swap_effect_value = static_cast<uint32_t>(state.dxgi_swap_effect.value());
+      telemetry.swap_effect = devkit_swapchain_info::internal::FormatDxgiSwapEffect(state.dxgi_swap_effect.value());
+    } else if (fallback_desc.has_value()) {
+      telemetry.swap_effect_value = fallback_desc->present_mode;
+      telemetry.flags = (telemetry.flags != 0u ? telemetry.flags : fallback_desc->present_flags);
+    }
+
+    telemetry.reshade_color_space = StreamToString(state.reshade_color_space);
+    if (state.tracked_set_color_space.has_value()) {
+      telemetry.tracked_set_color_space = devkit_swapchain_info::internal::FormatDxgiColorSpace(
+          state.tracked_set_color_space.value());
+    } else if (is_display_proxy && proxy_target_color_space.has_value()) {
+      if (const auto mapped = devkit_swapchain_info::internal::MapReshadeToDxgiColorSpace(proxy_target_color_space.value());
+          mapped.has_value()) {
+        telemetry.tracked_set_color_space = devkit_swapchain_info::internal::FormatDxgiColorSpace(mapped.value());
+      }
+    }
+
+    if (telemetry.tracked_set_color_space.has_value()) {
+      telemetry.dxgi_color_space = telemetry.tracked_set_color_space.value();
+    } else if (const auto mapped = devkit_swapchain_info::internal::MapReshadeToDxgiColorSpace(state.reshade_color_space);
+               mapped.has_value()) {
+      telemetry.dxgi_color_space = devkit_swapchain_info::internal::FormatDxgiColorSpace(mapped.value());
+    }
+    telemetry.display = state.cached_display;
+  } else if (fallback_desc.has_value()) {
+    telemetry.has_swapchain = true;
+    query_hwnd = fallback_hwnd;
+    if (fallback_hwnd != nullptr) {
+      telemetry.window_handle = FormatPointer(fallback_hwnd);
+    }
+    telemetry.format = StreamToString(fallback_desc->back_buffer.texture.format);
+    telemetry.width = fallback_desc->back_buffer.texture.width;
+    telemetry.height = fallback_desc->back_buffer.texture.height;
+    telemetry.buffer_count = fallback_desc->back_buffer_count;
+    telemetry.swap_effect_value = fallback_desc->present_mode;
+    telemetry.flags = fallback_desc->present_flags;
+    telemetry.is_flip = fallback_is_flip;
+  }
+
+  // Live query via MonitorFromWindow -> IDXGIFactory4 -> IDXGIOutput6::GetDesc1 works across all APIs and reflects live HDR toggles.
+  if (query_hwnd != nullptr) {
+    if (auto live_display = devkit_swapchain_info::QueryDisplayHdrInfoForHwnd(query_hwnd); live_display.has_value()) {
+      telemetry.display = std::move(live_display);
+    }
+  }
+  return telemetry;
+}
+
+[[nodiscard]] uint64_t ResolveResourceFromViewForMcp(uint32_t device_index, uint64_t resource_view_handle) {
+  reshade::api::device* target_device = nullptr;
+  {
+    std::shared_lock list_lock(device_data_list_mutex);
+    if (device_index >= device_data_list.size()) {
+      throw std::runtime_error(std::format("Device #{} is not available.", device_index));
+    }
+    target_device = device_data_list[device_index]->device;
+  }
+
+  reshade::api::resource original_resource = {0u};
+  bool found_view = false;
+  reshade::api::device* view_device = nullptr;
+  renodx::utils::resource::GetResourceViewInfo(
+      reshade::api::resource_view{resource_view_handle},
+      [&](const renodx::utils::resource::ResourceViewInfo& view_info) {
+        found_view = true;
+        view_device = view_info.device;
+        original_resource = view_info.original_resource;
+      });
+  if (!found_view || original_resource.handle == 0u) {
+    throw std::runtime_error(std::format(
+        "Resource view {} is not tracked or has no underlying resource.",
+        FormatHandle(resource_view_handle)));
+  }
+  if (view_device != nullptr && view_device != target_device) {
+    throw std::runtime_error(std::format(
+        "Resource view {} belongs to a different device.",
+        FormatHandle(resource_view_handle)));
+  }
+  return original_resource.handle;
+}
+
+[[nodiscard]] devkit_upgrade_suggest::ResourceSnapshot CollectResourcesForUpgradeSuggestForMcp(uint32_t device_index) {
+  reshade::api::device* target_device = nullptr;
+  uint32_t swapchain_width = 0u;
+  uint32_t swapchain_height = 0u;
+  {
+    std::shared_lock list_lock(device_data_list_mutex);
+    if (device_index >= device_data_list.size()) {
+      throw std::runtime_error(std::format("Device #{} is not available.", device_index));
+    }
+    auto* device_data = device_data_list[device_index];
+    std::shared_lock device_lock(device_data->mutex);
+    target_device = device_data->device;
+    if (device_data->primary_swapchain_desc.has_value()) {
+      swapchain_width = device_data->primary_swapchain_desc->back_buffer.texture.width;
+      swapchain_height = device_data->primary_swapchain_desc->back_buffer.texture.height;
+    }
+  }
+
+  devkit_upgrade_suggest::ResourceSnapshot snapshot = {
+      .swapchain_width = swapchain_width,
+      .swapchain_height = swapchain_height,
+  };
+  renodx::utils::resource::ForEachResourceInfo([&](const renodx::utils::resource::ResourceInfo& info) {
+    if (info.device != target_device || info.destroyed || info.is_clone) return;
+    if (info.desc.type == reshade::api::resource_type::buffer
+        || info.desc.type == reshade::api::resource_type::unknown) {
+      return;
+    }
+    const auto effective_format = (info.upgraded ? info.fallback_desc.texture.format : info.desc.texture.format);
+    snapshot.resources.push_back(devkit_upgrade_suggest::TrackedResourceEntry{
+        .handle = info.resource.handle,
+        .format = effective_format,
+        .width = info.desc.texture.width,
+        .height = info.desc.texture.height,
+        .depth_or_layers = info.desc.texture.depth_or_layers,
+        .samples = info.desc.texture.samples,
+        .usage = info.desc.usage,
+        .is_swapchain = info.is_swap_chain,
+        .is_upgraded = info.upgraded,
+        .clone_active = info.clone_enabled,
+        .format_name = StreamToString(effective_format),
+    });
+  });
+  return snapshot;
+}
+
+[[nodiscard]] devkit_ui_audit::UiViews ResolveUiViewsForMcp(uint32_t device_index) {
+  const auto snapshot = CollectFrameOverview(device_index);
+  const auto trace = devkit_resource_chain::TraceBackward(
+      snapshot,
+      0u,
+      devkit_resource_chain::DEFAULT_MAX_DEPTH,
+      devkit_resource_chain::MAX_ALLOWED_NODES);
+
+  const devkit_resource_chain::ChainNode* ui_node = nullptr;
+  for (const auto& node : trace.nodes) {
+    if (std::ranges::find(node.role_hints, "ui_overlay") != node.role_hints.end()) {
+      ui_node = &node;
+      break;
+    }
+  }
+  if (ui_node == nullptr) {
+    throw std::runtime_error(
+        "No ui_overlay pass was found in the current snapshot. Queue a snapshot with devkit_queue_snapshot or pass beforeViewHandle and afterViewHandle explicitly.");
+  }
+
+  const auto command_it = std::ranges::find_if(
+      snapshot.commands,
+      [ui_node](const devkit_frame_overview::Command& command) {
+        return command.draw_index == ui_node->draw_index;
+      });
+  if (command_it == snapshot.commands.end() || command_it->targets.empty()) {
+    throw std::runtime_error(std::format(
+        "UI overlay draw #{} has no tracked render target in the snapshot.",
+        ui_node->draw_index));
+  }
+
+  const auto& target = command_it->targets.front();
+  if (target.view_handle == 0u) {
+    throw std::runtime_error(std::format(
+        "UI overlay draw #{} target {} has no tracked resource view handle; pass beforeViewHandle and afterViewHandle explicitly.",
+        ui_node->draw_index,
+        FormatHandle(target.resource_handle)));
+  }
+
+  uint64_t before_view_handle = 0u;
+  for (const auto& input : command_it->inputs) {
+    if (input.view_handle != 0u
+        && input.resource_handle != target.resource_handle
+        && input.width == target.width
+        && input.height == target.height) {
+      before_view_handle = input.view_handle;
+      break;
+    }
+  }
+
+  if (before_view_handle == 0u) {
+    for (const auto& node : trace.nodes) {
+      if (node.draw_index >= ui_node->draw_index) continue;
+      const bool is_tonemap = std::ranges::find(node.role_hints, "tonemap_candidate") != node.role_hints.end();
+      if (!is_tonemap) continue;
+      for (const auto& node_target : node.targets) {
+        if (node_target.view_handle != 0u
+            && node_target.resource_handle != target.resource_handle
+            && node_target.width == target.width
+            && node_target.height == target.height) {
+          before_view_handle = node_target.view_handle;
+          break;
+        }
+      }
+      if (before_view_handle != 0u) break;
+    }
+  }
+
+  if (before_view_handle == 0u) {
+    for (auto it = trace.nodes.rbegin(); it != trace.nodes.rend(); ++it) {
+      if (it->draw_index >= ui_node->draw_index) continue;
+      for (const auto& node_target : it->targets) {
+        if (node_target.view_handle != 0u
+            && node_target.resource_handle != target.resource_handle
+            && node_target.width == target.width
+            && node_target.height == target.height) {
+          before_view_handle = node_target.view_handle;
+          break;
+        }
+      }
+      if (before_view_handle != 0u) break;
+    }
+  }
+
+  if (before_view_handle == 0u) {
+    for (const auto& input : command_it->inputs) {
+      if (input.view_handle != 0u && input.resource_handle != target.resource_handle) {
+        before_view_handle = input.view_handle;
+        break;
+      }
+    }
+  }
+
+  if (before_view_handle == 0u) {
+    throw std::runtime_error(std::format(
+        "UI overlay draw #{} writes in-place to {} with no separate pre-UI scene view in the snapshot; pass beforeViewHandle and afterViewHandle explicitly.",
+        ui_node->draw_index,
+        FormatHandle(target.resource_handle)));
+  }
+
+  std::vector<uint32_t> ui_shader_hashes;
+  for (const auto& shader : ui_node->shaders) {
+    if (shader.hash != 0u) {
+      ui_shader_hashes.push_back(shader.hash);
+    }
+  }
+
+  return devkit_ui_audit::UiViews{
+      .before_view_handle = before_view_handle,
+      .after_view_handle = target.view_handle,
+      .ui_draw_index = ui_node->draw_index,
+      .ui_shader_hashes = std::move(ui_shader_hashes),
+  };
+}
+
+[[nodiscard]] devkit_ui_audit::CapturedPair CaptureUiPairForMcp(
+    uint32_t device_index,
+    uint64_t before_view_handle,
+    uint64_t after_view_handle,
+    bool prefer_clone,
+    std::string_view measure_point,
+    const std::optional<reshade::api::subresource_box>& region) {
+  const auto analysis_context = devkit_resource_analysis::ToolContext{
+      .resolve_device_index = BuildResolveDeviceIndexCallback(true),
+      .resolve_draw_curve_views = ResolveDrawCurveViewsForMcp,
+      .enqueue_request = EnqueuePendingResourceAnalysisRequest,
+      .cancel_request = CancelPendingResourceAnalysisRequest,
+      .is_stopping = []() { return devkit_mcp_session.stop_requested.load(); },
+  };
+  auto request = std::make_shared<devkit_resource_analysis::PendingRequest>();
+  request->resource_view = reshade::api::resource_view{before_view_handle};
+  request->diff_view_b = reshade::api::resource_view{after_view_handle};
+  request->prefer_clone = prefer_clone;
+  request->region = region;
+  request->at_frame_end = (measure_point == "frame_end");
+  request->diff_mode = true;
+
+  if (!analysis_context.enqueue_request(device_index, request)) {
+    throw std::runtime_error(std::format("Failed to queue UI pair readback for device #{}.", device_index));
+  }
+
+  {
+    std::unique_lock request_lock(request->mutex);
+    if (const auto outcome = devkit_resource_analysis::internal::WaitForPendingRequest(
+            request.get(),
+            &request_lock,
+            analysis_context,
+            std::chrono::seconds(15),
+            [&request] { return request->completed || request->started; });
+        outcome != devkit_resource_analysis::internal::WaitOutcome::READY) {
+      request->canceled = true;
+      request_lock.unlock();
+      analysis_context.cancel_request(device_index, request);
+      if (outcome == devkit_resource_analysis::internal::WaitOutcome::STOPPING) {
+        throw std::runtime_error("The Devkit is shutting down; UI audit readback was canceled.");
+      }
+      throw std::runtime_error(
+          request->at_frame_end
+              ? "Timed out waiting for the next frame end (reshade_present) for UI audit readback."
+              : "Timed out waiting for the next present for UI audit readback.");
+    }
+    if (const auto outcome = devkit_resource_analysis::internal::WaitForPendingRequest(
+            request.get(),
+            &request_lock,
+            analysis_context,
+            std::chrono::seconds(60),
+            [&request] { return request->completed; });
+        outcome != devkit_resource_analysis::internal::WaitOutcome::READY) {
+      request->canceled = true;
+      request_lock.unlock();
+      analysis_context.cancel_request(device_index, request);
+      if (outcome == devkit_resource_analysis::internal::WaitOutcome::STOPPING) {
+        throw std::runtime_error("The Devkit is shutting down; UI audit readback was canceled.");
+      }
+      throw std::runtime_error("Timed out waiting for UI audit readback to complete.");
+    }
+  }
+
+  if (!request->result.has_value()) {
+    throw std::runtime_error("UI audit readback completed without a result.");
+  }
+  if (request->result->is_error) {
+    throw std::runtime_error(request->result->text);
+  }
+  if (request->diff_width_a != request->diff_width_b || request->diff_height_a != request->diff_height_b) {
+    throw std::runtime_error(std::format(
+        "Before view ({}x{}) and after view ({}x{}) have different dimensions.",
+        request->diff_width_a,
+        request->diff_height_a,
+        request->diff_width_b,
+        request->diff_height_b));
+  }
+
+  return devkit_ui_audit::CapturedPair{
+      .width = request->diff_width_a,
+      .height = request->diff_height_a,
+      .before_format = std::move(request->diff_format_a),
+      .after_format = std::move(request->diff_format_b),
+      .before_handle = std::move(request->diff_handle_a),
+      .after_handle = std::move(request->diff_handle_b),
+      .before_used_clone = request->diff_used_clone_a,
+      .after_used_clone = request->diff_used_clone_b,
+      .rgba_before = std::move(request->diff_rgba_a),
+      .rgba_after = std::move(request->diff_rgba_b),
+  };
+}
+
+[[nodiscard]] std::string GetDeviceApiForMcp(uint32_t device_index) {
+  std::shared_lock list_lock(device_data_list_mutex);
+  if (device_index >= device_data_list.size()) {
+    throw std::runtime_error(std::format("Device #{} is not available.", device_index));
+  }
+  auto* device_data = device_data_list[device_index];
+  if (device_data->device == nullptr) {
+    return "unknown";
+  }
+  return StreamToString(device_data->device->get_api());
 }
 
 void RegisterDevkitMcpTools(renodx::utils::mcp::Server& server) {
   const devkit_mcp_runtime::RegistrationContext context = {
       .build_snapshot_tools_context = BuildSnapshotToolsContext,
       .build_shader_inspection_tool_context = []() { return devkit_shader_inspection::ToolContext{
-                                                         .resolve_device_index = BuildResolveDeviceIndexCallback(),
+                                                         .resolve_device_index = BuildResolveDeviceIndexCallback(false),
                                                          .get_shader_summary = BuildTrackedShaderSummaryForDevice,
                                                          .get_disassembly = BuildMcpShaderDisassemblySection,
                                                          .get_decompilation = BuildMcpShaderDecompilationSection,
                                                      }; },
       .build_live_shaders_tool_context = []() { return devkit_live_shaders::ToolContext{
-                                                    .resolve_device_index = BuildResolveDeviceIndexCallback(),
+                                                    .resolve_device_index = BuildResolveDeviceIndexCallback(false),
                                                     .dump_shader = DumpTrackedShaderForMcp,
                                                     .set_live_shader_path = SetLiveShaderPathForMcp,
                                                     .load_live_shaders = LoadLiveShadersForMcp,
                                                     .unload_live_shaders = UnloadLiveShadersForMcp,
+                                                    .set_shader_source = SetShaderSourceForMcp,
+                                                    .set_draw_bypass = SetDrawBypassForMcp,
+                                                    .write_shader_stub = WriteShaderStubForMcp,
+                                                    .shader_coverage = ShaderCoverageForMcp,
+                                                    .auto_dump = AutoDumpForMcp,
                                                 }; },
       .build_analyze_resource_tool_context = []() { return devkit_resource_analysis::ToolContext{
-                                                        .resolve_device_index = BuildResolveDeviceIndexCallback(),
+                                                        .resolve_device_index = BuildResolveDeviceIndexCallback(true),
+                                                        .resolve_draw_curve_views = ResolveDrawCurveViewsForMcp,
                                                         .enqueue_request = EnqueuePendingResourceAnalysisRequest,
                                                         .cancel_request = CancelPendingResourceAnalysisRequest,
+                                                        .is_stopping = []() { return devkit_mcp_session.stop_requested.load(); },
                                                     }; },
+      .build_watch_region_tool_context = []() { return devkit_watch_region::ToolContext{
+                                                    .resolve_device_index = BuildResolveDeviceIndexCallback(true),
+                                                    .enqueue_request = EnqueuePendingWatchRegionRequest,
+                                                    .cancel_request = CancelPendingWatchRegionRequest,
+                                                    .collect_snapshot_commands = CollectFrameOverview,
+                                                    .is_stopping = []() { return devkit_mcp_session.stop_requested.load(); },
+                                                }; },
+      .build_gpu_timing_tool_context = []() { return devkit_gpu_timing::ToolContext{
+                                                  .resolve_device_index = BuildResolveDeviceIndexCallback(false),
+                                                  .enqueue_request = EnqueueGpuTimingRequest,
+                                                  .cancel_request = CancelGpuTimingRequest,
+                                                  .collect_snapshot_commands = CollectFrameOverview,
+                                                  .is_stopping = []() { return devkit_mcp_session.stop_requested.load(); },
+                                              }; },
       .build_resource_clone_tool_context = []() { return devkit_resource_clone::ToolContext{
-                                                      .resolve_device_index = BuildResolveDeviceIndexCallback(),
+                                                      .resolve_device_index = BuildResolveDeviceIndexCallback(false),
                                                       .set_resource_clone = SetResourceCloneForMcp,
                                                       .replace_resource_with_file = ReplaceTrackedResourceWithFileForMcp,
+                                                      .upgrade_rules = UpgradeRulesForMcp,
                                                   }; },
       .build_texture_replace_tool_context = []() { return devkit_texture_replace::ToolContext{
-                                                       .resolve_device_index = BuildResolveDeviceIndexCallback(),
+                                                       .resolve_device_index = BuildResolveDeviceIndexCallback(false),
                                                        .set_enabled = SetTextureReplaceEnabledForMcp,
                                                        .reload_boot_cache = ReloadBootTextureCacheForMcp,
                                                        .set_rules = SetTextureReplaceRulesForMcp,
@@ -4191,7 +7625,288 @@ void RegisterDevkitMcpTools(renodx::utils::mcp::Server& server) {
                                                        .clear_observations = ClearTextureReplaceObservationsForMcp,
                                                        .dump_observation = DumpTextureReplaceObservationForMcp,
                                                    }; },
+      .build_resource_chain_tool_context = []() { return devkit_resource_chain::ToolContext{
+                                                      .resolve_device_index = BuildResolveDeviceIndexCallback(false),
+                                                      .collect_frame_overview = CollectFrameOverview,
+                                                  }; },
+      .build_constant_diff_tool_context = []() { return devkit_constant_diff::ToolContext{
+                                                     .resolve_device_index = BuildResolveDeviceIndexCallback(false),
+                                                     .capture_draw_constants = CaptureDrawConstantsForMcp,
+                                                     .baseline_store = &constant_diff_baseline_store,
+                                                 }; },
+      .build_shader_similarity_tool_context = []() { return devkit_shader_similarity::ToolContext{
+                                                         .resolve_device_index = BuildResolveDeviceIndexCallback(false),
+                                                         .collect_fingerprints = CollectShaderFingerprintsForMcp,
+                                                     }; },
+      .build_tonemap_compare_tool_context = []() { return devkit_tonemap_compare::ToolContext{
+                                                       .resolve_device_index = BuildResolveDeviceIndexCallback(true),
+                                                       .capture_float4 = [](
+                                                                             uint32_t device_index,
+                                                                             uint64_t resource_view_handle,
+                                                                             bool prefer_clone,
+                                                                             std::string_view measure_point,
+                                                                             const std::optional<reshade::api::subresource_box>& region,
+                                                                             uint32_t settle_frames) {
+                                                         const auto analysis_context = devkit_resource_analysis::ToolContext{
+                                                             .resolve_device_index = BuildResolveDeviceIndexCallback(true),
+                                                             .resolve_draw_curve_views = ResolveDrawCurveViewsForMcp,
+                                                             .enqueue_request = EnqueuePendingResourceAnalysisRequest,
+                                                             .cancel_request = CancelPendingResourceAnalysisRequest,
+                                                             .is_stopping = []() { return devkit_mcp_session.stop_requested.load(); },
+                                                         };
+                                                         auto request = std::make_shared<devkit_resource_analysis::PendingRequest>();
+                                                         request->resource_view = reshade::api::resource_view{resource_view_handle};
+                                                         request->prefer_clone = prefer_clone;
+                                                         request->region = region;
+                                                         request->at_frame_end = (measure_point == "frame_end");
+                                                         request->raw_float4_mode = true;
+                                                         request->settle_frames = std::max(1u, settle_frames);
+
+                                                         if (!analysis_context.enqueue_request(device_index, request)) {
+                                                           throw std::runtime_error(std::format("Failed to queue float4 readback for device #{}.", device_index));
+                                                         }
+
+                                                         {
+                                                           std::unique_lock request_lock(request->mutex);
+                                                           if (const auto outcome = devkit_resource_analysis::internal::WaitForPendingRequest(
+                                                                   request.get(),
+                                                                   &request_lock,
+                                                                   analysis_context,
+                                                                   std::chrono::seconds(15),
+                                                                   [&request] { return request->completed || request->started; });
+                                                               outcome != devkit_resource_analysis::internal::WaitOutcome::READY) {
+                                                             request->canceled = true;
+                                                             request_lock.unlock();
+                                                             analysis_context.cancel_request(device_index, request);
+                                                             if (outcome == devkit_resource_analysis::internal::WaitOutcome::STOPPING) {
+                                                               throw std::runtime_error("The Devkit is shutting down; float4 readback was canceled.");
+                                                             }
+                                                             throw std::runtime_error(
+                                                                 request->at_frame_end
+                                                                     ? "Timed out waiting for the next frame end (reshade_present) for float4 readback."
+                                                                     : "Timed out waiting for the next present for float4 readback.");
+                                                           }
+                                                           if (const auto outcome = devkit_resource_analysis::internal::WaitForPendingRequest(
+                                                                   request.get(),
+                                                                   &request_lock,
+                                                                   analysis_context,
+                                                                   std::chrono::seconds(60),
+                                                                   [&request] { return request->completed; });
+                                                               outcome != devkit_resource_analysis::internal::WaitOutcome::READY) {
+                                                             request->canceled = true;
+                                                             request_lock.unlock();
+                                                             analysis_context.cancel_request(device_index, request);
+                                                             if (outcome == devkit_resource_analysis::internal::WaitOutcome::STOPPING) {
+                                                               throw std::runtime_error("The Devkit is shutting down; float4 readback was canceled.");
+                                                             }
+                                                             throw std::runtime_error("Timed out waiting for float4 readback to complete.");
+                                                           }
+                                                         }
+
+                                                         if (!request->result.has_value()) {
+                                                           throw std::runtime_error("Float4 readback completed without a result.");
+                                                         }
+                                                         if (request->result->is_error) {
+                                                           throw std::runtime_error(request->result->text);
+                                                         }
+                                                         return devkit_tonemap_compare::CapturedFrame{
+                                                             .width = request->diff_width_a,
+                                                             .height = request->diff_height_a,
+                                                             .format = std::move(request->diff_format_a),
+                                                             .resolved_handle = std::move(request->diff_handle_a),
+                                                             .used_clone = request->diff_used_clone_a,
+                                                             .rgba = std::move(request->diff_rgba_a),
+                                                         };
+                                                       },
+                                                   }; },
+      .build_swapchain_info_tool_context = []() { return devkit_swapchain_info::ToolContext{
+                                                      .resolve_device_index = BuildResolveDeviceIndexCallback(true),
+                                                      .collect_swapchain_telemetry = BuildSwapchainTelemetryForMcp,
+                                                  }; },
+      .build_upgrade_suggest_tool_context = []() { return devkit_upgrade_suggest::ToolContext{
+                                                       .resolve_device_index = BuildResolveDeviceIndexCallback(false),
+                                                       .resolve_resource_from_view = ResolveResourceFromViewForMcp,
+                                                       .collect_resources = CollectResourcesForUpgradeSuggestForMcp,
+                                                   }; },
+      .build_ui_audit_tool_context = []() { return devkit_ui_audit::ToolContext{
+                                                .resolve_device_index = BuildResolveDeviceIndexCallback(true),
+                                                .resolve_ui_views = ResolveUiViewsForMcp,
+                                                .capture_pair = CaptureUiPairForMcp,
+                                            }; },
+      .build_mod_scaffold_tool_context = []() { return devkit_mod_scaffold::ToolContext{
+                                                    .resolve_device_index = BuildResolveDeviceIndexCallback(false),
+                                                    .collect_frame_overview = CollectFrameOverview,
+                                                    .collect_resources = CollectResourcesForUpgradeSuggestForMcp,
+                                                    .collect_fingerprints = CollectShaderFingerprintsForMcp,
+                                                    .get_device_api = GetDeviceApiForMcp,
+                                                }; },
+      .build_anomaly_monitor_tool_context = []() { return devkit_anomaly_monitor::ToolContext{
+                                                       .resolve_device_index = BuildResolveDeviceIndexCallback(false),
+                                                       .start = [](
+                                                                    uint32_t device_index,
+                                                                    uint64_t watch_view_handle,
+                                                                    devkit_resource_analysis::Signal signal,
+                                                                    uint32_t sample_every_n_frames,
+                                                                    bool prefer_clone) {
+                                                         std::shared_lock list_lock(device_data_list_mutex);
+                                                         if (device_index >= device_data_list.size()) {
+                                                           throw std::runtime_error(std::format("Device #{} is not available.", device_index));
+                                                         }
+                                                         auto* device_data = device_data_list[device_index];
+                                                         if (device_data->is_display_proxy) {
+                                                           throw std::runtime_error("Anomaly monitoring needs the game's device, not the Display Proxy's.");
+                                                         }
+
+                                                         std::unordered_set<uint32_t> baseline_shaders;
+                                                         {
+                                                           std::shared_lock device_lock(device_data->mutex);
+                                                           for (const auto& [shader_hash, details] : device_data->shader_details) {
+                                                             (void)details;
+                                                             baseline_shaders.insert(shader_hash);
+                                                           }
+                                                           for (const auto pipeline_handle : device_data->live_pipelines) {
+                                                             renodx::utils::pipeline::GetPipelineInfo(
+                                                                 reshade::api::pipeline{pipeline_handle},
+                                                                 [&baseline_shaders](const auto& info) {
+                                                                   for (const auto& identity : info.shader_details) {
+                                                                     if (identity.shader_hash != 0u) {
+                                                                       baseline_shaders.insert(identity.shader_hash);
+                                                                     }
+                                                                   }
+                                                                 });
+                                                           }
+                                                         }
+
+                                                         auto& monitor = device_data->anomaly_monitor;
+                                                         std::unique_lock monitor_lock(monitor.mutex);
+                                                         monitor.active = true;
+                                                         monitor.frames_observed = 0u;
+                                                         monitor.sample_every_n_frames = sample_every_n_frames;
+                                                         monitor.watch_view_handle = watch_view_handle;
+                                                         monitor.signal = signal;
+                                                         monitor.prefer_clone = prefer_clone;
+                                                         monitor.saw_hdr_frame = false;
+                                                         monitor.baseline_shader_hashes = std::move(baseline_shaders);
+                                                         monitor.reported_shader_hashes.clear();
+                                                         monitor.pending_shader_hashes.clear();
+                                                         monitor.last_swapchain_format = reshade::api::format::unknown;
+                                                         monitor.last_swapchain_width = 0u;
+                                                         monitor.last_swapchain_height = 0u;
+                                                         monitor.events.clear();
+                                                         device_data->anomaly_monitor_active.store(true, std::memory_order_relaxed);
+                                                         return devkit_anomaly_monitor::internal::BuildStatusPayload(device_index, monitor);
+                                                       },
+                                                       .stop = [](uint32_t device_index) {
+                                                         std::shared_lock list_lock(device_data_list_mutex);
+                                                         if (device_index >= device_data_list.size()) {
+                                                           throw std::runtime_error(std::format("Device #{} is not available.", device_index));
+                                                         }
+                                                         auto* device_data = device_data_list[device_index];
+                                                         auto& monitor = device_data->anomaly_monitor;
+                                                         std::unique_lock monitor_lock(monitor.mutex);
+                                                         monitor.active = false;
+                                                         device_data->anomaly_monitor_active.store(false, std::memory_order_relaxed);
+                                                         return devkit_anomaly_monitor::internal::BuildStatusPayload(device_index, monitor);
+                                                       },
+                                                       .clear = [](uint32_t device_index) {
+                                                         std::shared_lock list_lock(device_data_list_mutex);
+                                                         if (device_index >= device_data_list.size()) {
+                                                           throw std::runtime_error(std::format("Device #{} is not available.", device_index));
+                                                         }
+                                                         auto* device_data = device_data_list[device_index];
+                                                         auto& monitor = device_data->anomaly_monitor;
+                                                         std::unique_lock monitor_lock(monitor.mutex);
+                                                         monitor.saw_hdr_frame = false;
+                                                         monitor.reported_shader_hashes.clear();
+                                                         monitor.pending_shader_hashes.clear();
+                                                         monitor.events.clear();
+                                                         return devkit_anomaly_monitor::internal::BuildStatusPayload(device_index, monitor);
+                                                       },
+                                                       .status = [](uint32_t device_index) {
+                                                         std::shared_lock list_lock(device_data_list_mutex);
+                                                         if (device_index >= device_data_list.size()) {
+                                                           throw std::runtime_error(std::format("Device #{} is not available.", device_index));
+                                                         }
+                                                         auto* device_data = device_data_list[device_index];
+                                                         auto& monitor = device_data->anomaly_monitor;
+                                                         std::shared_lock monitor_lock(monitor.mutex);
+                                                         return devkit_anomaly_monitor::internal::BuildStatusPayload(device_index, monitor);
+                                                       },
+                                                   }; },
+      .build_split_screen_tool_context = []() { return devkit_split_screen::ToolContext{
+                                                    .resolve_device_index = BuildResolveDeviceIndexCallback(false),
+                                                    .update_split_screen = [](
+                                                                               uint32_t device_index,
+                                                                               std::optional<bool> enabled,
+                                                                               std::optional<float> position,
+                                                                               bool capture_baseline,
+                                                                               bool clear_baseline) {
+                                                      std::shared_lock list_lock(device_data_list_mutex);
+                                                      if (device_index >= device_data_list.size()) {
+                                                        throw std::runtime_error(std::format("Device #{} is not available.", device_index));
+                                                      }
+                                                      auto* device_data = device_data_list[device_index];
+                                                      if (device_data->is_display_proxy) {
+                                                        throw std::runtime_error("Split-screen wipe needs the game's device, not the Display Proxy's.");
+                                                      }
+
+                                                      auto& split = device_data->split_screen;
+                                                      std::unique_lock split_lock(split.mutex);
+                                                      if (clear_baseline) {
+                                                        split.clear_requested = true;
+                                                        split.capture_requested = false;
+                                                        if (!enabled.has_value()) {
+                                                          split.enabled = false;
+                                                        }
+                                                      }
+                                                      if (capture_baseline) {
+                                                        split.capture_requested = true;
+                                                        split.clear_requested = false;
+                                                      }
+                                                      if (position.has_value()) {
+                                                        split.position = std::clamp(position.value(), 0.0f, 1.0f);
+                                                      }
+                                                      if (enabled.has_value()) {
+                                                        split.enabled = enabled.value();
+                                                      }
+                                                      return json{
+                                                          {"deviceIndex", device_index},
+                                                          {"enabled", split.enabled},
+                                                          {"position", split.position},
+                                                          {"captureRequested", split.capture_requested},
+                                                          {"clearRequested", split.clear_requested},
+                                                          {"hasBaseline", split.baseline_texture.handle != 0u},
+                                                          {"baselineWidth", split.baseline_width},
+                                                          {"baselineHeight", split.baseline_height},
+                                                          {"baselineFormat", StreamToString(split.baseline_format)},
+                                                      };
+                                                    },
+                                                }; },
       .set_tools_path = devkit_tools_path::SetToolsPath,
+      .wait_for_capture_key = [](uint32_t virtual_key, std::chrono::seconds timeout) {
+        uint32_t presses_before = 0u;
+        {
+          std::unique_lock key_lock(capture_key_state.mutex);
+          // Up to four MCP connections can call at once; one armed key keeps a press from serving two captures.
+          if (capture_key_state.armed_key != 0u) {
+            throw std::runtime_error("Another Devkit tool call is already waiting for a key press; try again after it ends.");
+          }
+          capture_key_state.armed_key = virtual_key;
+          presses_before = capture_key_state.presses;
+        }
+        // Polled on the MCP connection thread; OnReShadePresent counts presses of the armed key once per frame.
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        bool pressed = false;
+        while (!pressed && std::chrono::steady_clock::now() < deadline && !devkit_mcp_session.stop_requested.load()) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+          std::shared_lock key_lock(capture_key_state.mutex);
+          pressed = (capture_key_state.presses != presses_before);
+        }
+        std::unique_lock key_lock(capture_key_state.mutex);
+        capture_key_state.armed_key = 0u;
+        return pressed;
+      },
+      .is_stopping = []() { return devkit_mcp_session.stop_requested.load(); },
   };
   devkit_mcp_runtime::RegisterTools(server, context);
 }
@@ -4203,39 +7918,120 @@ void EnsureDevkitMcpServerStarted() {
       []() { return NarrowAscii(devkit_mcp_session.server.GetPipeName()); });
 }
 
+// Starts recording a snapshot of the device's next frame. Called between two frames: by the device's present for a
+// queued snapshot, and by a watch's frame end for withSnapshot.
+uint64_t StartSnapshotFrame(DeviceData* device_data) {
+  std::unique_lock lock(device_data->mutex);
+  device_data->draw_details_list.clear();
+  device_data->draw_detail_indexes_by_cmd_list.clear();
+  device_data->resource_usage_by_handle.clear();
+  device_data->snapshot_rows.clear();
+  device_data->snapshot_row_layout_key = 0u;
+  ++device_data->snapshot_rows_generation;
+  device_data->snapshot_rows_valid = false;
+  device_data->snapshot_id = ++snapshots_started;
+  device_data->gl_program_uniforms.clear();
+  device_data->snapshot_mapped_constant_buffer_bytes.clear();
+  snapshot_submission_counter.store(0u, std::memory_order_relaxed);
+  snapshot_device = device_data->device;
+  return device_data->snapshot_id;
+}
+
 void OnInitDevice(reshade::api::device* device) {
-  if (renodx::utils::device_proxy::IsCreatingProxyDevice()
-      || renodx::utils::device_proxy::IsProxyDevice(device)) {
-    return;
-  }
+  // The Display Proxy's D3D11 device (a RenoDX proxy mod or the Devkit's Device Proxy) is not a game device. It is listed
+  // after the game's device as a measure-only device, so that the final HDR10 output it presents can be measured. Its
+  // device is not yet known to IsProxyDevice while D3D11CreateDevice runs, hence IsCreatingProxyDevice.
+  const bool is_display_proxy = renodx::utils::device_proxy::IsCreatingProxyDevice()
+                                || renodx::utils::device_proxy::IsProxyDevice(device);
 
   const auto device_api = device->get_api();
-  if (devkit_primary_device_api.load(std::memory_order_acquire)
-          == static_cast<uint32_t>(reshade::api::device_api::d3d9)
-      && device_api != reshade::api::device_api::d3d9) {
-    return;
-  }
-  if (device_api != reshade::api::device_api::d3d9) {
-    std::shared_lock list_lock(device_data_list_mutex);
-    for (auto* existing_device_data : device_data_list) {
-      if (existing_device_data == nullptr || existing_device_data->device == nullptr) continue;
-      if (existing_device_data->device->get_api() == reshade::api::device_api::d3d9) {
-        return;
+  // Other devices a D3D9 game creates next to its own (video decoders, overlays) stay unlisted.
+  if (!is_display_proxy) {
+    if (devkit_primary_device_api.load(std::memory_order_acquire)
+            == static_cast<uint32_t>(reshade::api::device_api::d3d9)
+        && device_api != reshade::api::device_api::d3d9) {
+      return;
+    }
+    if (device_api != reshade::api::device_api::d3d9) {
+      std::shared_lock list_lock(device_data_list_mutex);
+      for (auto* existing_device_data : device_data_list) {
+        if (existing_device_data == nullptr || existing_device_data->device == nullptr) continue;
+        if (existing_device_data->device->get_api() == reshade::api::device_api::d3d9) {
+          return;
+        }
       }
     }
   }
 
   auto* device_data = renodx::utils::data::Create<DeviceData>(device);
   std::unique_lock lock(device_data_list_mutex);
+  device_data->device = device;
+  device_data->is_display_proxy = is_display_proxy;
+  device_data_list.emplace_back(device_data);
+  if (is_display_proxy) return;
+
+  if (upgrade_rules_launch_state == UpgradeRulesLaunchState::APPLIED) {
+    if (renodx::utils::resource::upgrade::shared.IsEventHandler()) {
+      if (!renodx::utils::resource::upgrade::SetUpgradeInfos(device, launch_upgrade_rules)) {
+        reshade::log::message(
+            reshade::log::level::error,
+            "devkit: upgrade rules not applied: no resource upgrade data on this device.");
+      }
+    } else {
+      // A mod loaded after the Devkit took the upgrade handlers; its device data and rule list are not ours to replace.
+      upgrade_rules_launch_state = UpgradeRulesLaunchState::MOD_OWNS_UPGRADES;
+      std::error_code marker_error;
+      std::filesystem::remove(GetUpgradeRulesLaunchMarkerPath(), marker_error);
+      reshade::log::message(
+          reshade::log::level::warning,
+          "devkit: upgrade rules not applied: a RenoDX mod loaded after the Devkit owns resource upgrades.");
+    }
+  }
+
   uint32_t unknown_api = 0u;
   devkit_primary_device_api.compare_exchange_strong(
       unknown_api,
       static_cast<uint32_t>(device_api),
       std::memory_order_acq_rel,
       std::memory_order_acquire);
-  device_data->device = device;
   device_data->is_d3d9_ex = renodx::utils::device::IsD3D9ExDevice(device);
-  device_data_list.emplace_back(device_data);
+  if (device_api == reshade::api::device_api::d3d9) {
+    D3DDEVICE_CREATION_PARAMETERS creation_parameters = {};
+    if (SUCCEEDED(reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(device->get_native()))
+                      ->GetCreationParameters(&creation_parameters))) {
+      device_data->is_d3d9_pure_device = (creation_parameters.BehaviorFlags & D3DCREATE_PUREDEVICE) != 0u;
+    }
+    if (device_data->is_d3d9_pure_device) {
+      reshade::log::message(
+          reshade::log::level::warning,
+          "devkit: D3D9 device created with D3DCREATE_PUREDEVICE: snapshots still read its state; a state read that fails leaves its field out.");
+    }
+  }
+  device_data->watch_region_watcher.begin_linked_snapshot = [device_data]() -> std::optional<uint64_t> {
+    if (snapshot_queued_device != nullptr) return std::nullopt;
+    // The previous snapshot's Vulkan constant copies are read back in finish_present, after this call: starting now
+    // would clear the draws they belong to.
+    {
+      std::shared_lock lock(device_data->mutex);
+      if (device_data->constant_buffer_readback.has_value()) return std::nullopt;
+    }
+    // Claimed first, so a snapshot started meanwhile from the overlay or MCP cannot interleave with this one.
+    reshade::api::device* no_snapshot = nullptr;
+    if (!snapshot_device.compare_exchange_strong(no_snapshot, device_data->device)) return std::nullopt;
+    return StartSnapshotFrame(device_data);
+  };
+  // The watch hooks run before the snapshot numbers the command, so the snapshot's next number is the command's.
+  device_data->watch_region_watcher.peek_snapshot_command =
+      [device](reshade::api::command_list* cmd_list) -> std::optional<devkit_watch_region::SnapshotCommandKey> {
+    if (snapshot_device != device || cmd_list->get_device() != device) return std::nullopt;
+    const auto* command_list_data = renodx::utils::data::Get<CommandListData>(cmd_list);
+    if (command_list_data == nullptr) return std::nullopt;
+    return devkit_watch_region::SnapshotCommandKey{
+        .cmd_list_handle = reinterpret_cast<uint64_t>(cmd_list),
+        .cmd_list_draw_index = command_list_data->draw_counter,
+        .cmd_list_recording = command_list_data->recording,
+    };
+  };
 
   if (g_device_proxy_dx9ex_bootstrap_pending && device->get_api() == reshade::api::device_api::d3d9) {
     const bool shared_proxy_was_active = IsSharedDeviceProxyActive();
@@ -4274,6 +8070,7 @@ void OnInitDevice(reshade::api::device* device) {
 }
 
 void OnDestroyDevice(reshade::api::device* device) {
+  renodx::utils::shader::DrainDeferredReplacementPipelines(device, true);
   if (snapshot_device == device) {
     snapshot_device = nullptr;
   }
@@ -4282,7 +8079,36 @@ void OnDestroyDevice(reshade::api::device* device) {
   }
   auto* device_data = renodx::utils::data::Get<DeviceData>(device);
   if (device_data == nullptr) return;
-  if (GetSelectedDeviceData() == device_data) {
+  devkit_watch_region::Shutdown(&device_data->watch_region_watcher, device);
+  devkit_gpu_timing::Shutdown(&device_data->gpu_timing_timer, device);
+  device_data->anomaly_monitor_active.store(false, std::memory_order_relaxed);
+  {
+    std::unique_lock monitor_lock(device_data->anomaly_monitor.mutex);
+    device_data->anomaly_monitor.active = false;
+  }
+  reshade::api::resource split_screen_baseline = {0u};
+  {
+    std::unique_lock split_lock(device_data->split_screen.mutex);
+    split_screen_baseline = std::exchange(device_data->split_screen.baseline_texture, {0u});
+    device_data->split_screen.baseline_width = 0u;
+    device_data->split_screen.baseline_height = 0u;
+    device_data->split_screen.baseline_format = reshade::api::format::unknown;
+    device_data->split_screen.enabled = false;
+    device_data->split_screen.capture_requested = false;
+    device_data->split_screen.clear_requested = false;
+  }
+  if (split_screen_baseline.handle != 0u) {
+    device->destroy_resource(split_screen_baseline);
+  }
+  std::optional<DeviceData::ConstantBufferReadback> pending_readback = std::nullopt;
+  {
+    std::unique_lock lock(device_data->mutex);
+    pending_readback = std::exchange(device_data->constant_buffer_readback, std::nullopt);
+  }
+  if (pending_readback.has_value()) {
+    device->destroy_resource(pending_readback->readback_buffer);
+  }
+  if (!device_data->is_display_proxy && GetSelectedDeviceData() == device_data) {
     DestroyDeviceProxyOutputWindow();
   }
   std::unique_lock list_lock(device_data_list_mutex);
@@ -4290,7 +8116,41 @@ void OnDestroyDevice(reshade::api::device* device) {
   if (device_data_list.empty()) {
     devkit_primary_device_api.store(0u, std::memory_order_release);
   }
-  std::unique_lock device_lock(device_data->mutex);
+  // Requests still waiting for a present of this device fail now rather than at their 15 s timeout, so the MCP server
+  // stops promptly when ReShade unloads the add-ons after the last device (AddonUninit joins the connection threads).
+  const auto fail_pending_requests = [](auto* requests) {
+    for (const auto& request : *requests) {
+      {
+        std::scoped_lock request_lock(request->mutex);
+        if (request->completed) continue;
+        request->result = ToolResult{
+            .text = "The device was destroyed before the request could be processed.",
+            .structured_content = devkit_resource_analysis::json{{"error", "The device was destroyed before the request could be processed."}},
+            .is_error = true,
+        };
+        request->completed = true;
+      }
+      request->cv.notify_all();
+    }
+    requests->clear();
+  };
+  // The lock ends before Delete frees device_data, which holds the mutex.
+  {
+    std::unique_lock device_lock(device_data->mutex);
+    fail_pending_requests(&device_data->pending_resource_analysis_requests);
+    fail_pending_requests(&device_data->pending_frame_end_resource_analysis_requests);
+    // The device is idle when it is destroyed, so the Vulkan frame-end copies can be freed here.
+    for (const auto& request : device_data->pending_vulkan_frame_end_analyses) {
+      if (request->frame_end_copy.handle != 0u) {
+        device->destroy_resource(request->frame_end_copy);
+      }
+      if (request->diff_frame_end_copy_b.handle != 0u) {
+        device->destroy_resource(request->diff_frame_end_copy_b);
+      }
+    }
+    fail_pending_requests(&device_data->pending_vulkan_frame_end_analyses);
+    fail_pending_requests(&device_data->pending_live_shader_requests);
+  }
   renodx::utils::data::Delete<DeviceData>(device);
 }
 
@@ -4357,18 +8217,125 @@ bool OnCreateSwapchain(reshade::api::swapchain_desc& desc, void* hwnd) {
   return changed;
 }
 
+void CaptureSwapchainNativeState(
+    reshade::api::swapchain* swapchain,
+    DeviceData* device_data,
+    bool refresh_output) {
+  if (swapchain == nullptr || device_data == nullptr) return;
+  auto* device = swapchain->get_device();
+  if (device == nullptr) return;
+
+  DeviceData::SwapchainNativeState state = {
+      .swapchain_handle = reinterpret_cast<uint64_t>(swapchain),
+      .hwnd = static_cast<HWND>(swapchain->get_hwnd()),
+      .buffer_count = swapchain->get_back_buffer_count(),
+      .reshade_color_space = swapchain->get_color_space(),
+  };
+
+  if (const auto back_buffer = swapchain->get_current_back_buffer(); back_buffer.handle != 0u) {
+    const auto back_buffer_desc = device->get_resource_desc(back_buffer);
+    state.width = back_buffer_desc.texture.width;
+    state.height = back_buffer_desc.texture.height;
+    state.format = back_buffer_desc.texture.format;
+  }
+
+  if (renodx::utils::device::IsDXGI(device) && swapchain->get_native() != 0u) {
+    auto* native_unknown = reinterpret_cast<IUnknown*>(swapchain->get_native());
+    Microsoft::WRL::ComPtr<IDXGISwapChain1> dxgi_swapchain1;
+    if (SUCCEEDED(native_unknown->QueryInterface(IID_PPV_ARGS(&dxgi_swapchain1))) && dxgi_swapchain1 != nullptr) {
+      DXGI_SWAP_CHAIN_DESC1 desc1 = {};
+      if (SUCCEEDED(dxgi_swapchain1->GetDesc1(&desc1))) {
+        state.width = desc1.Width;
+        state.height = desc1.Height;
+        state.buffer_count = desc1.BufferCount;
+        state.dxgi_format = desc1.Format;
+        state.dxgi_swap_effect = desc1.SwapEffect;
+        state.flags = desc1.Flags;
+        state.is_flip = IsFlipSwapchainPresentMode(static_cast<uint32_t>(desc1.SwapEffect));
+      }
+
+      // SpecialK / renodx::utils::swapchain::ChangeColorSpace records SetColorSpace1 via this private data GUID.
+      static constexpr GUID SKID_SWAP_CHAIN_COLOR_SPACE =
+          {0x18b57e4, 0x1493, 0x4953, {0xad, 0xf2, 0xde, 0x6d, 0x99, 0xcc, 0x5, 0xe5}};
+      DXGI_COLOR_SPACE_TYPE tracked_dxgi_color_space = DXGI_COLOR_SPACE_CUSTOM;
+      UINT data_size = sizeof(tracked_dxgi_color_space);
+      if (SUCCEEDED(dxgi_swapchain1->GetPrivateData(SKID_SWAP_CHAIN_COLOR_SPACE, &data_size, &tracked_dxgi_color_space))
+          && data_size == sizeof(tracked_dxgi_color_space)) {
+        state.tracked_set_color_space = tracked_dxgi_color_space;
+      }
+
+      if (refresh_output) {
+        state.cached_display = devkit_swapchain_info::QueryDxgiSwapchainOutputDesc1(dxgi_swapchain1.Get());
+      }
+    }
+  }
+
+  if (refresh_output && !state.cached_display.has_value() && state.hwnd != nullptr) {
+    state.cached_display = devkit_swapchain_info::QueryDisplayHdrInfoForHwnd(state.hwnd);
+  }
+
+  const std::unique_lock lock(device_data->mutex);
+  if (!refresh_output) {
+    if (const auto existing = device_data->swapchain_native_states.find(swapchain);
+        existing != device_data->swapchain_native_states.end()) {
+      state.cached_display = existing->second.cached_display;
+      state.last_output_refresh_present = existing->second.last_output_refresh_present;
+    }
+  } else {
+    state.last_output_refresh_present = device_data->present_count;
+  }
+  if (!state.dxgi_swap_effect.has_value()) {
+    if (const auto desc_it = device_data->swapchain_descs.find(swapchain);
+        desc_it != device_data->swapchain_descs.end()) {
+      state.flags = desc_it->second.present_flags;
+      state.is_flip = IsFlipSwapchainPresentMode(desc_it->second.present_mode);
+    }
+  }
+  device_data->swapchain_native_states[swapchain] = std::move(state);
+  if (device_data->primary_telemetry_swapchain == nullptr) {
+    device_data->primary_telemetry_swapchain = swapchain;
+  }
+}
+
 void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   auto* device = swapchain->get_device();
   if (renodx::utils::device_proxy::IsCreatingProxyDevice()
       || renodx::utils::device_proxy::IsCreatingProxySwapchain()
       || renodx::utils::device_proxy::IsProxyDevice(device)) {
     auto* hwnd = static_cast<HWND>(swapchain->get_hwnd());
-    const std::unique_lock<std::shared_mutex> lock(pending_created_swapchain_mutex);
-    if (hwnd != nullptr) {
-      pending_created_swapchain_descs.erase(hwnd);
-    } else {
-      pending_created_swapchain_fallback_desc.reset();
+    {
+      const std::unique_lock<std::shared_mutex> lock(pending_created_swapchain_mutex);
+      if (hwnd != nullptr) {
+        pending_created_swapchain_descs.erase(hwnd);
+      } else {
+        pending_created_swapchain_fallback_desc.reset();
+      }
     }
+    auto* proxy_device_data = renodx::utils::data::Get<DeviceData>(device);
+    if (proxy_device_data == nullptr || !proxy_device_data->is_display_proxy) return;
+
+    std::vector<DeviceData::DisplayProxyBackBufferView> back_buffer_views;
+    for (uint32_t index = 0u; index < swapchain->get_back_buffer_count(); ++index) {
+      const auto back_buffer = swapchain->get_back_buffer(index);
+      const auto back_buffer_desc = device->get_resource_desc(back_buffer);
+      const reshade::api::resource_view_desc view_desc(reshade::api::format_to_default_typed(back_buffer_desc.texture.format));
+      reshade::api::resource_view view = {0u};
+      if (!device->create_resource_view(back_buffer, reshade::api::resource_usage::render_target, view_desc, &view)) {
+        reshade::log::message(reshade::log::level::warning, "devkit::OnInitSwapchain(failed to create a view on a Display Proxy back buffer)");
+        continue;
+      }
+      renodx::utils::resource::OnInitResourceView(device, back_buffer, reshade::api::resource_usage::render_target, view_desc, view);
+      back_buffer_views.push_back({
+          .view = view,
+          .back_buffer = back_buffer,
+          .back_buffer_desc = back_buffer_desc,
+      });
+    }
+    {
+      const std::unique_lock lock(proxy_device_data->mutex);
+      proxy_device_data->display_proxy_back_buffer_views[swapchain] = std::move(back_buffer_views);
+    }
+    CaptureSwapchainNativeState(swapchain, proxy_device_data, true);
     return;
   }
 
@@ -4397,6 +8364,13 @@ void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   if (!used_create_desc) {
     tracked_desc.back_buffer = device->get_resource_desc(swapchain->get_current_back_buffer());
     tracked_desc.back_buffer_count = swapchain->get_back_buffer_count();
+  } else {
+    // LOCAL (wolfensteintno): OpenGL can hand over a stale create desc from a helper window; trust the real back buffer size.
+    const auto back_buffer_desc = device->get_resource_desc(swapchain->get_current_back_buffer());
+    if (back_buffer_desc.texture.width != 0u && back_buffer_desc.texture.height != 0u) {
+      tracked_desc.back_buffer.texture.width = back_buffer_desc.texture.width;
+      tracked_desc.back_buffer.texture.height = back_buffer_desc.texture.height;
+    }
   }
 
   const bool is_flip = IsFlipSwapchainPresentMode(tracked_desc.present_mode);
@@ -4411,6 +8385,7 @@ void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
       device_data->primary_swapchain_is_flip = is_flip;
     }
   }
+  CaptureSwapchainNativeState(swapchain, device_data, true);
 
   if (renodx::utils::device_proxy::shared.data->use_device_proxy.load(std::memory_order_relaxed)
       && !renodx::utils::device_proxy::shared.data->remove_device_proxy.load(std::memory_order_relaxed)
@@ -4421,20 +8396,45 @@ void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
 
 void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
   auto* device = swapchain->get_device();
-  if (renodx::utils::device_proxy::IsProxyDevice(device)) return;
-
   auto* device_data = renodx::utils::data::Get<DeviceData>(device);
   if (device_data == nullptr) return;
+
+  if (device_data->is_display_proxy) {
+    // Released before a resize too: DXGI ResizeBuffers fails while a view still references a back buffer.
+    std::vector<DeviceData::DisplayProxyBackBufferView> back_buffer_views;
+    {
+      const std::unique_lock lock(device_data->mutex);
+      if (auto pair = device_data->display_proxy_back_buffer_views.find(swapchain);
+          pair != device_data->display_proxy_back_buffer_views.end()) {
+        back_buffer_views = std::move(pair->second);
+        device_data->display_proxy_back_buffer_views.erase(pair);
+      }
+      device_data->swapchain_native_states.erase(swapchain);
+      if (!resize && device_data->primary_telemetry_swapchain == swapchain) {
+        device_data->primary_telemetry_swapchain = nullptr;
+      }
+    }
+    for (const auto& back_buffer_view : back_buffer_views) {
+      renodx::utils::resource::OnDestroyResourceView(device, back_buffer_view.view);
+      device->destroy_resource_view(back_buffer_view.view);
+    }
+    return;
+  }
+  if (renodx::utils::device_proxy::IsProxyDevice(device)) return;
 
   {
     const std::unique_lock<std::shared_mutex> lock(device_data->mutex);
     device_data->swapchain_descs.erase(swapchain);
     device_data->swapchain_windows.erase(swapchain);
+    device_data->swapchain_native_states.erase(swapchain);
     if (!resize && device_data->primary_swapchain == swapchain) {
       device_data->primary_swapchain = nullptr;
       device_data->primary_swapchain_desc.reset();
       device_data->primary_swapchain_hwnd = nullptr;
       device_data->primary_swapchain_is_flip = false;
+    }
+    if (!resize && device_data->primary_telemetry_swapchain == swapchain) {
+      device_data->primary_telemetry_swapchain = nullptr;
     }
   }
 
@@ -4446,12 +8446,20 @@ void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
 }
 
 void OnInitCommandList(reshade::api::command_list* cmd_list) {
-  if (renodx::utils::data::Get<DeviceData>(cmd_list->get_device()) == nullptr) return;
-  renodx::utils::data::Create<CommandListData>(cmd_list);
+  auto* device_data = renodx::utils::data::Get<DeviceData>(cmd_list->get_device());
+  if (device_data == nullptr) return;
+  devkit_watch_region::OnCommandListReset(&device_data->watch_region_watcher, cmd_list, false);
+  devkit_gpu_timing::OnCommandListReset(&device_data->gpu_timing_timer, cmd_list, false);
+  if (device_data->is_display_proxy) return;
+  renodx::utils::data::Create<CommandListData>(cmd_list)->recording = ++command_list_recordings;
 }
 
 void OnDestroyCommandList(reshade::api::command_list* cmd_list) {
   auto* device = cmd_list->get_device();
+  if (auto* device_data = renodx::utils::data::Get<DeviceData>(device); device_data != nullptr) {
+    devkit_watch_region::OnCommandListReset(&device_data->watch_region_watcher, cmd_list, true);
+    devkit_gpu_timing::OnCommandListReset(&device_data->gpu_timing_timer, cmd_list, true);
+  }
   if (SupportsSnapshotSubmissionOrder(device->get_api())) {
     if (auto* device_data = renodx::utils::data::Get<DeviceData>(device);
         device_data != nullptr) {
@@ -4465,6 +8473,10 @@ void OnDestroyCommandList(reshade::api::command_list* cmd_list) {
 
 void OnResetCommandList(reshade::api::command_list* cmd_list) {
   auto* device = cmd_list->get_device();
+  if (auto* device_data = renodx::utils::data::Get<DeviceData>(device); device_data != nullptr) {
+    devkit_watch_region::OnCommandListReset(&device_data->watch_region_watcher, cmd_list, false);
+    devkit_gpu_timing::OnCommandListReset(&device_data->gpu_timing_timer, cmd_list, false);
+  }
   if (SupportsSnapshotSubmissionOrder(device->get_api())) {
     if (auto* device_data = renodx::utils::data::Get<DeviceData>(device);
         device_data != nullptr) {
@@ -4476,7 +8488,7 @@ void OnResetCommandList(reshade::api::command_list* cmd_list) {
   auto* data = renodx::utils::data::Get<CommandListData>(cmd_list);
   if (data == nullptr) return;
   renodx::utils::data::Delete<CommandListData>(cmd_list);
-  renodx::utils::data::Create<CommandListData>(cmd_list);
+  renodx::utils::data::Create<CommandListData>(cmd_list)->recording = ++command_list_recordings;
 }
 
 void OnInitPipelineTrackAddons(
@@ -4486,13 +8498,18 @@ void OnInitPipelineTrackAddons(
     const reshade::api::pipeline_subobject* subobjects,
     reshade::api::pipeline pipeline) {
   auto* data = renodx::utils::data::Get<DeviceData>(device);
-  if (data == nullptr) return;
+  if (data == nullptr || data->is_display_proxy) return;
   if (data->has_synced_addon_shaders) return;
+  // The present thread reassigns disk shaders and switches sources under this lock.
+  const std::unique_lock lock(data->mutex);
 
   bool found_replacement = false;
   renodx::utils::shader::ForEachRuntimeReplacement(device, [&](uint32_t shader_hash, std::span<const uint8_t> bytecode) {
-        found_replacement = true;
         auto* shader_details = data->GetShaderDetails(shader_hash);
+        // The Devkit's own live files share the runtime map; they are not an add-on's replacement.
+        if (shader_details->HasCompiledDiskShader()
+            && shader_details->disk_shader->GetCompilationData().data() == bytecode.data()) return;
+        found_replacement = true;
         shader_details->addon_shader = bytecode;
         if (shader_details->shader_source != ShaderDetails::ShaderSource::DISK_SHADER) {
           shader_details->shader_source = ShaderDetails::ShaderSource::ADDON_SHADER;
@@ -4510,19 +8527,23 @@ void OnInitPipeline(
     const reshade::api::pipeline_subobject* subobjects,
     reshade::api::pipeline pipeline) {
   if (pipeline.handle == 0u) return;
-  if (layout.handle == 0u) return;
 
   auto* data = renodx::utils::data::Get<DeviceData>(device);
-  if (data == nullptr) return;
+  if (data == nullptr || data->is_display_proxy) return;
   const std::unique_lock lock(data->mutex);
-  data->live_pipelines.emplace(pipeline.handle);
 
+  // Blend states are recorded whatever the layout: D3D12 pipeline states whose root signature is embedded in the shader
+  // are created with a null layout. OnDestroyPipeline erases the entry either way.
   for (const auto& subobject : std::span<const reshade::api::pipeline_subobject>(subobjects, subobject_count)) {
     if (subobject.type == reshade::api::pipeline_subobject_type::blend_state) {
       const auto* blend_desc = reinterpret_cast<const reshade::api::blend_desc*>(subobject.data);
       data->pipeline_blends[pipeline.handle] = *blend_desc;
     }
   }
+
+  // Live-pipeline tracking still skips null-layout pipelines, as it did before blend states were recorded for them.
+  if (layout.handle == 0u) return;
+  data->live_pipelines.emplace(pipeline.handle);
 }
 
 void OnDestroyPipeline(
@@ -4621,21 +8642,42 @@ void OnBindPipeline(
   if (pair != device_data->pipeline_blends.end()) {
     auto& blend_desc = pair->second;
     cmd_list_data->blend_desc = blend_desc;
+  } else if (renodx::utils::bitwise::HasFlag(stage, reshade::api::pipeline_stage::output_merger)) {
+    if (pipeline.handle == 0u) {
+      // D3D10/11 OMSetBlendState(nullptr) and ClearState (bound as stage 'all') restore the default state, in which
+      // blending is off; keeping the previous state would report the next draws as blended.
+      cmd_list_data->blend_desc = reshade::api::blend_desc{};
+    } else {
+      // A pipeline whose blend state was never recorded (created before the Devkit loaded, or without a blend
+      // subobject): its state is unknown, not the previous pipeline's.
+      cmd_list_data->blend_desc = std::nullopt;
+    }
   }
 }
 
-bool OnCopyResource(
+void NotifyWatchRegionWrite(
     reshade::api::command_list* cmd_list,
+    devkit_watch_region::WriterKind kind,
+    const devkit_watch_region::WrittenTarget& target) {
+  auto* device_data = renodx::utils::data::Get<DeviceData>(cmd_list->get_device());
+  if (device_data == nullptr) return;
+  devkit_watch_region::OnResourceWrite(&device_data->watch_region_watcher, cmd_list, kind, target);
+}
+
+void RecordSnapshotCopyOrResolve(
+    reshade::api::command_list* cmd_list,
+    DrawDetails::DrawMethods draw_method,
     reshade::api::resource source,
-    reshade::api::resource dest) {
+    reshade::api::resource dest,
+    const char* foreign_message) {
   reshade::api::device* active_snapshot_device = snapshot_device;
-  if (active_snapshot_device == nullptr) return false;
+  if (active_snapshot_device == nullptr) return;
 
   auto* device = cmd_list->get_device();
 
   if (device == active_snapshot_device) {
     DrawDetails draw_details = {
-        .draw_method = DrawDetails::DrawMethods::COPY,
+        .draw_method = draw_method,
         .timestamp = std::chrono::system_clock::now(),
         .cmd_list_handle = reinterpret_cast<uint64_t>(cmd_list),
         .copy_source = source,
@@ -4644,10 +8686,11 @@ bool OnCopyResource(
     if (auto* command_list_data = renodx::utils::data::Get<CommandListData>(cmd_list);
         command_list_data != nullptr) {
       draw_details.cmd_list_draw_index = command_list_data->draw_counter++;
+      draw_details.cmd_list_recording = command_list_data->recording;
     }
 
     auto* device_data = renodx::utils::data::Get<DeviceData>(device);
-    if (device_data == nullptr) return false;
+    if (device_data == nullptr) return;
     std::unique_lock lock(device_data->mutex);
     if (snapshot_trace_with_snapshot) {
       reshade::log::message(reshade::log::level::debug, std::format("Snapshot #{}", device_data->draw_details_list.size()).c_str());
@@ -4659,9 +8702,16 @@ bool OnCopyResource(
     }
     device_data->snapshot_rows_valid = false;
   } else {
-    reshade::log::message(reshade::log::level::debug, "Foreign Copy.");
+    reshade::log::message(reshade::log::level::debug, foreign_message);
   }
+}
 
+bool OnCopyResource(
+    reshade::api::command_list* cmd_list,
+    reshade::api::resource source,
+    reshade::api::resource dest) {
+  NotifyWatchRegionWrite(cmd_list, devkit_watch_region::WriterKind::COPY, {.resource = dest});
+  RecordSnapshotCopyOrResolve(cmd_list, DrawDetails::DrawMethods::COPY, source, dest, "Foreign Copy.");
   return false;
 }
 
@@ -4674,47 +8724,99 @@ bool OnCopyTextureRegion(
     uint32_t dest_subresource,
     const reshade::api::subresource_box* dest_box,
     reshade::api::filter_mode filter) {
-  reshade::api::device* active_snapshot_device = snapshot_device;
-  if (active_snapshot_device == nullptr) return false;
+  NotifyWatchRegionWrite(cmd_list, devkit_watch_region::WriterKind::COPY, {.resource = dest, .subresource = dest_subresource});
+  RecordSnapshotCopyOrResolve(cmd_list, DrawDetails::DrawMethods::COPY, source, dest, "Foreign Copy.");
+  return false;
+}
 
-  auto* device = cmd_list->get_device();
-
-  if (device == active_snapshot_device) {
-    DrawDetails draw_details = {
-        .draw_method = DrawDetails::DrawMethods::COPY,
-        .timestamp = std::chrono::system_clock::now(),
-        .cmd_list_handle = reinterpret_cast<uint64_t>(cmd_list),
-        .copy_source = source,
-        .copy_destination = dest,
-    };
-    if (auto* command_list_data = renodx::utils::data::Get<CommandListData>(cmd_list);
-        command_list_data != nullptr) {
-      draw_details.cmd_list_draw_index = command_list_data->draw_counter++;
-    }
-
-    auto* device_data = renodx::utils::data::Get<DeviceData>(device);
-    if (device_data == nullptr) return false;
-    std::unique_lock lock(device_data->mutex);
-    if (snapshot_trace_with_snapshot) {
-      reshade::log::message(reshade::log::level::debug, std::format("Snapshot #{}", device_data->draw_details_list.size()).c_str());
-    }
-    const auto draw_index = device_data->draw_details_list.size();
-    device_data->draw_details_list.push_back(std::move(draw_details));
-    if (SupportsSnapshotSubmissionOrder(device->get_api()) && device_data->draw_details_list.back().cmd_list_handle != 0u) {
-      device_data->draw_detail_indexes_by_cmd_list[device_data->draw_details_list.back().cmd_list_handle].push_back(draw_index);
-    }
-    device_data->snapshot_rows_valid = false;
-  } else {
-    reshade::log::message(reshade::log::level::debug, "Foreign Copy.");
+// OpenGL texture uploads from a bound pixel unpack buffer (glTexSubImage* with a buffer bound), reported as updates like the
+// same upload without a buffer. Only OpenGL is forwarded: D3D12 and Vulkan buffer-to-texture copies are not measured by the
+// watch (the snapshot draw list does not record them either).
+bool OnCopyBufferToTexture(
+    reshade::api::command_list* cmd_list,
+    reshade::api::resource source,
+    uint64_t source_offset,
+    uint32_t row_length,
+    uint32_t slice_height,
+    reshade::api::resource dest,
+    uint32_t dest_subresource,
+    const reshade::api::subresource_box* dest_box) {
+  if (cmd_list->get_device()->get_api() == reshade::api::device_api::opengl) {
+    NotifyWatchRegionWrite(cmd_list, devkit_watch_region::WriterKind::UPDATE, {.resource = dest, .subresource = dest_subresource});
   }
+  return false;
+}
 
+bool OnResolveTextureRegion(
+    reshade::api::command_list* cmd_list,
+    reshade::api::resource source,
+    uint32_t source_subresource,
+    const reshade::api::subresource_box* source_box,
+    reshade::api::resource dest,
+    uint32_t dest_subresource,
+    uint32_t dest_x,
+    uint32_t dest_y,
+    uint32_t dest_z,
+    reshade::api::format format) {
+  NotifyWatchRegionWrite(cmd_list, devkit_watch_region::WriterKind::RESOLVE, {.resource = dest, .subresource = dest_subresource});
+  RecordSnapshotCopyOrResolve(cmd_list, DrawDetails::DrawMethods::RESOLVE, source, dest, "Foreign Resolve.");
+  return false;
+}
+
+// On D3D11, UpdateSubresource on the immediate context raises the device-level event, not update_texture_region_command.
+bool OnUpdateTextureRegion(
+    reshade::api::device* device,
+    const reshade::api::subresource_data& data,
+    reshade::api::resource dest,
+    uint32_t dest_subresource,
+    const reshade::api::subresource_box* dest_box) {
+  auto* device_data = renodx::utils::data::Get<DeviceData>(device);
+  if (device_data == nullptr) return false;
+  devkit_watch_region::OnResourceWrite(&device_data->watch_region_watcher, nullptr, devkit_watch_region::WriterKind::UPDATE, {.resource = dest, .subresource = dest_subresource});
+  return false;
+}
+
+bool OnClearRenderTargetView(
+    reshade::api::command_list* cmd_list,
+    reshade::api::resource_view rtv,
+    const float color[4],
+    uint32_t rect_count,
+    const reshade::api::rect* rects) {
+  NotifyWatchRegionWrite(cmd_list, devkit_watch_region::WriterKind::CLEAR, {.view = rtv, .state = reshade::api::resource_usage::render_target});
+  return false;
+}
+
+bool OnClearUnorderedAccessViewUint(
+    reshade::api::command_list* cmd_list,
+    reshade::api::resource_view uav,
+    const uint32_t values[4],
+    uint32_t rect_count,
+    const reshade::api::rect* rects) {
+  NotifyWatchRegionWrite(cmd_list, devkit_watch_region::WriterKind::CLEAR, {.view = uav, .state = reshade::api::resource_usage::unordered_access});
+  return false;
+}
+
+bool OnClearUnorderedAccessViewFloat(
+    reshade::api::command_list* cmd_list,
+    reshade::api::resource_view uav,
+    const float values[4],
+    uint32_t rect_count,
+    const reshade::api::rect* rects) {
+  NotifyWatchRegionWrite(cmd_list, devkit_watch_region::WriterKind::CLEAR, {.view = uav, .state = reshade::api::resource_usage::unordered_access});
   return false;
 }
 
 void OnDestroyResource(reshade::api::device* device, reshade::api::resource resource) {
   auto* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return;
+  devkit_watch_region::OnResourceDestroyed(&data->watch_region_watcher, resource);
   const std::unique_lock lock(data->mutex);
+  // A D3D12 resource handle is its address, which a new buffer can reuse during the snapshot (in a later recording, unless
+  // the game releases a buffer a recorded list still uses).
+  auto& mapped_bytes = data->snapshot_mapped_constant_buffer_bytes;
+  mapped_bytes.erase(
+      mapped_bytes.lower_bound({resource.handle, 0u, 0u, 0u}),
+      mapped_bytes.lower_bound({resource.handle + 1u, 0u, 0u, 0u}));
   auto pair = data->preview_srvs.find(resource.handle);
   if (pair == data->preview_srvs.end()) return;
   auto srvs = pair->second;
@@ -4724,6 +8826,86 @@ void OnDestroyResource(reshade::api::device* device, reshade::api::resource reso
     }
   }
   data->preview_srvs.erase(pair);
+}
+
+void OnBeginRenderPass(
+    reshade::api::command_list* cmd_list,
+    uint32_t count,
+    const reshade::api::render_pass_render_target_desc* rts,
+    const reshade::api::render_pass_depth_stencil_desc* ds) {
+  auto* device_data = renodx::utils::data::Get<DeviceData>(cmd_list->get_device());
+  if (device_data == nullptr) return;
+  devkit_watch_region::OnBeginRenderPass(&device_data->watch_region_watcher, cmd_list, {rts, count});
+  devkit_gpu_timing::OnBeginRenderPass(&device_data->gpu_timing_timer, cmd_list, {rts, count});
+}
+
+void OnEndRenderPass(reshade::api::command_list* cmd_list) {
+  auto* device_data = renodx::utils::data::Get<DeviceData>(cmd_list->get_device());
+  if (device_data == nullptr) return;
+  devkit_watch_region::OnEndRenderPass(&device_data->watch_region_watcher, cmd_list);
+  devkit_gpu_timing::OnEndRenderPass(&device_data->gpu_timing_timer, cmd_list);
+}
+
+void OnBarrier(
+    reshade::api::command_list* cmd_list,
+    uint32_t count,
+    const reshade::api::resource* resources,
+    const reshade::api::resource_usage* old_states,
+    const reshade::api::resource_usage* new_states) {
+  auto* device_data = renodx::utils::data::Get<DeviceData>(cmd_list->get_device());
+  if (device_data == nullptr) return;
+  devkit_watch_region::OnBarrier(&device_data->watch_region_watcher, cmd_list, {resources, count}, {new_states, count});
+}
+
+void OnExecuteSecondaryCommandList(reshade::api::command_list* cmd_list, reshade::api::command_list* secondary_cmd_list) {
+  auto* device_data = renodx::utils::data::Get<DeviceData>(cmd_list->get_device());
+  if (device_data == nullptr) return;
+  devkit_watch_region::OnExecuteSecondaryCommandList(&device_data->watch_region_watcher, cmd_list, secondary_cmd_list);
+  devkit_gpu_timing::OnExecuteSecondaryCommandList(&device_data->gpu_timing_timer, cmd_list, secondary_cmd_list);
+}
+
+// Pushes are only recorded while a snapshot runs, so values kept from an earlier snapshot may have changed unseen.
+void DropPushConstantsOfEarlierSnapshots(CommandListData* data) {
+  const auto latest_snapshot_id = snapshots_started.load();
+  if (data->push_constants_snapshot_id == latest_snapshot_id) return;
+  data->push_constants.clear();
+  data->push_constants_snapshot_id = latest_snapshot_id;
+}
+
+void OnPushConstants(
+    reshade::api::command_list* cmd_list,
+    reshade::api::shader_stage stages,
+    reshade::api::pipeline_layout layout,
+    uint32_t layout_param,
+    uint32_t first,
+    uint32_t count,
+    const void* values) {
+  if (cmd_list->get_device() != snapshot_device) return;
+  auto* data = renodx::utils::data::Get<CommandListData>(cmd_list);
+  if (data == nullptr) return;
+  DropPushConstantsOfEarlierSnapshots(data);
+
+  // OpenGL addresses uniforms by location * 4, so a stray large location must not allocate without bound.
+  constexpr uint64_t MAX_PUSH_CONSTANT_VALUES = 65536u;
+  if (count == 0u || static_cast<uint64_t>(first) + count > MAX_PUSH_CONSTANT_VALUES) return;
+
+  // The hook runs on the thread that made the glUniform* call, after it, with that context current.
+  int gl_program = 0;
+  if (cmd_list->get_device()->get_api() == reshade::api::device_api::opengl) {
+    namespace gl_enum = renodx::addons::devkit::mcp::watch_region::gl_enum;
+    const auto* gl = renodx::addons::devkit::mcp::watch_region::GetOpenGLFunctions();
+    if (gl != nullptr && gl->get_current_context() != nullptr) {
+      gl->get_integerv(gl_enum::CURRENT_PROGRAM, &gl_program);
+    }
+  }
+  auto& pushed = data->push_constants[{layout.handle, layout_param, stages, static_cast<uint32_t>(gl_program)}];
+  if (pushed.values.size() < first + count) {
+    pushed.values.resize(first + count, 0u);
+    pushed.written.resize(first + count, false);
+  }
+  std::copy_n(static_cast<const uint32_t*>(values), count, pushed.values.begin() + first);
+  std::fill_n(pushed.written.begin() + first, count, true);
+  pushed.first_written = std::min(pushed.first_written, first);
 }
 
 void OnPushDescriptors(
@@ -4820,7 +9002,11 @@ void OnPushDescriptors(
 
         auto slot = std::pair<uint32_t, uint32_t>(pair_a, pair_b);
 
-        if (view.handle == 0u) {
+        // OpenGL view handles are (target << 40) | name and keep the target when a unit is unbound (name 0), for example
+        // after glBindMultiTextureEXT(unit, GL_TEXTURE_2D, 0) or glBindTextures with null names.
+        const bool unbound = (view.handle == 0u
+                              || (device->get_api() == reshade::api::device_api::opengl && (view.handle & 0xFFFFFFFFu) == 0u));
+        if (unbound) {
           destination->erase(slot);
         } else {
           auto detail_item = GetResourceViewDetails(view, device);
@@ -4831,6 +9017,12 @@ void OnPushDescriptors(
     }
 
     case reshade::api::descriptor_type::constant_buffer: {
+      // Constant buffers are kept per pixel and compute stage: D3D11 binds every stage's buffers through the same layout
+      // parameter, so one map would let a vertex or compute bind overwrite the pixel shader's slot. A bind visible to
+      // both (OpenGL binds uniform buffers for all stages) goes into both.
+      const bool binds_pixel = renodx::utils::bitwise::HasFlag(stages, reshade::api::shader_stage::pixel);
+      const bool binds_compute = renodx::utils::bitwise::HasFlag(stages, reshade::api::shader_stage::compute);
+      if (!binds_pixel && !binds_compute) return;
       for (uint32_t i = 0; i < update.count; i++) {
         uint32_t pair_a = 0u;
         uint32_t pair_b = 0u;
@@ -4871,7 +9063,12 @@ void OnPushDescriptors(
         }
         const auto buffer_range =
             static_cast<const reshade::api::buffer_range*>(update.descriptors)[i];
-        data->constants[{pair_a, pair_b}] = buffer_range;
+        if (binds_pixel) {
+          data->pixel_constants[{pair_a, pair_b}] = buffer_range;
+        }
+        if (binds_compute) {
+          data->compute_constants[{pair_a, pair_b}] = buffer_range;
+        }
       }
       return;
     }
@@ -4888,6 +9085,14 @@ bool OnDraw(reshade::api::command_list* cmd_list, DrawDetails::DrawMethods draw_
 
   auto* device_data = renodx::utils::data::Get<DeviceData>(device);
   if (device_data == nullptr) return false;
+
+  // First, so that the stamp is as close to the draw as possible.
+  devkit_gpu_timing::OnDrawOrDispatch(&device_data->gpu_timing_timer, cmd_list, draw_method == DrawDetails::DrawMethods::DISPATCH);
+  devkit_watch_region::OnDrawOrDispatch(
+      &device_data->watch_region_watcher,
+      cmd_list,
+      draw_method == DrawDetails::DrawMethods::DISPATCH);
+  if (device_data->is_display_proxy) return false;
 
   struct BoundShader {
     reshade::api::pipeline_stage stage;
@@ -4968,30 +9173,483 @@ bool OnDraw(reshade::api::command_list* cmd_list, DrawDetails::DrawMethods draw_
         if (std::ranges::find(bind.shader_hashes, identity.shader_hash) == bind.shader_hashes.end()) {
           bind.shader_hashes.push_back(identity.shader_hash);
         }
+        const bool replaced_on_create = std::ranges::find(info->replaced_shader_subobject_indexes, identity.subobject_index)
+                                        != info->replaced_shader_subobject_indexes.end();
+        const bool replaced_on_bind = info->details.initialized_replacement
+                                      && info->details.replacement_pipeline.handle != 0u
+                                      && renodx::utils::bitwise::HasFlag(info->details.replacement_stages, identity.stage);
+        if ((replaced_on_create || replaced_on_bind)
+            && std::ranges::find(bind.replaced_shader_hashes, identity.shader_hash) == bind.replaced_shader_hashes.end()) {
+          bind.replaced_shader_hashes.push_back(identity.shader_hash);
+        }
       }
     }
     return *bound_shaders;
   };
 
+  if (device_data->shader_coverage_active.load(std::memory_order_relaxed)) {
+    const auto& coverage_shaders = get_bound_shaders();
+    auto& coverage = device_data->shader_coverage;
+    // Most draws use no replaced shader: find that under the shared lock so recording threads do not serialize.
+    const bool watched_shader_bound = [&] {
+      std::shared_lock watched_lock(coverage.mutex);
+      return std::ranges::any_of(coverage_shaders.shaders, [&](const auto& bound) {
+        return coverage.watched.contains(bound.shader_hash);
+      });
+    }();
+    if (watched_shader_bound) {
+      std::unique_lock coverage_lock(coverage.mutex);
+      for (const auto& [stage, shader_hash] : coverage_shaders.shaders) {
+        if (!coverage.watched.contains(shader_hash)) continue;
+        auto& entry = coverage.entries[shader_hash];
+        if (entry.draws == 0u) {
+          entry.first_frame = coverage.frame;
+        }
+        if (entry.draws == 0u || entry.last_frame != coverage.frame) {
+          ++entry.frames_seen;
+        }
+        entry.last_frame = coverage.frame;
+        ++entry.draws;
+      }
+    }
+  }
+
+  if (device_data->anomaly_monitor_active.load(std::memory_order_relaxed)) {
+    const auto& monitor_shaders = get_bound_shaders();
+    auto& monitor = device_data->anomaly_monitor;
+    const bool has_unseen_shader = [&] {
+      std::shared_lock monitor_lock(monitor.mutex);
+      return std::ranges::any_of(monitor_shaders.shaders, [&](const auto& bound) {
+        return !monitor.baseline_shader_hashes.contains(bound.shader_hash)
+               && !monitor.reported_shader_hashes.contains(bound.shader_hash)
+               && !monitor.pending_shader_hashes.contains(bound.shader_hash);
+      });
+    }();
+    if (has_unseen_shader) {
+      std::unique_lock monitor_lock(monitor.mutex);
+      if (monitor.active) {
+        for (const auto& [stage, shader_hash] : monitor_shaders.shaders) {
+          (void)stage;
+          if (!monitor.baseline_shader_hashes.contains(shader_hash)
+              && !monitor.reported_shader_hashes.contains(shader_hash)) {
+            monitor.pending_shader_hashes.insert(shader_hash);
+          }
+        }
+      }
+    }
+  }
+
   if (device == snapshot_device) {
 
     auto* command_list_data = renodx::utils::data::Get<CommandListData>(cmd_list);
     if (command_list_data == nullptr) return false;
+    DropPushConstantsOfEarlierSnapshots(command_list_data);
     DrawDetails draw_details = {};
     draw_details.timestamp = std::chrono::system_clock::now();
     draw_details.draw_method = draw_method;
     draw_details.cmd_list_handle = reinterpret_cast<uint64_t>(cmd_list);
     draw_details.cmd_list_draw_index = command_list_data->draw_counter++;
-    draw_details.constants = command_list_data->constants;
+    draw_details.cmd_list_recording = command_list_data->recording;
     // draw_details.pipeline_binds = command_list_data->pipeline_binds;
     if (draw_method == DrawDetails::DrawMethods::DISPATCH) {
+      draw_details.constants = command_list_data->compute_constants;
       draw_details.srv_binds = command_list_data->compute_srv_binds;
       draw_details.uav_binds = command_list_data->compute_uav_binds;
     } else {
+      draw_details.constants = command_list_data->pixel_constants;
       draw_details.srv_binds = command_list_data->pixel_srv_binds;
       draw_details.uav_binds = command_list_data->pixel_uav_binds;
     }
-    draw_details.blend_desc = command_list_data->blend_desc;
+    if (device->get_api() == reshade::api::device_api::opengl) {
+      // A GL texture can be bound before it has storage (its details were taken at the bind), or get its storage without
+      // a ReShade event (glCopyTexImage2D, entry points ReShade does not hook), so the tracker has nothing for it. Retry
+      // the tracker, then ask ReShade's GL device, which queries the texture on this thread's current context. Such a
+      // texture has no upgrade, clone or upload info; one without storage (width 0) stays unknown.
+      namespace gl_enum = renodx::addons::devkit::mcp::watch_region::gl_enum;
+      const auto* gl = renodx::addons::devkit::mcp::watch_region::GetOpenGLFunctions();
+      const auto resolve_untracked = [&](std::map<std::pair<uint32_t, uint32_t>, ResourceViewDetails>* binds) {
+        for (auto& [slot, details] : *binds) {
+          if (details.resource.handle != 0u) continue;
+          details = GetResourceViewDetails(details.resource_view, device);
+          if (details.resource.handle != 0u) continue;
+          // ReShade's queries raise GL errors the game would see for a name that is no texture any more (deleted after
+          // the bind) and for buffer textures without a buffer; a GL_TEXTURE (0x1702) target, from glBindTextures or
+          // glBindTextureUnit without GL 4.5, hides the real target they would need.
+          const auto view_target = static_cast<unsigned int>(details.resource_view.handle >> 40u);
+          const auto texture_name = static_cast<unsigned int>(details.resource_view.handle & 0xFFFFFFFFu);
+          if (gl == nullptr || gl->get_current_context() == nullptr || view_target == gl_enum::TEXTURE
+              || view_target == gl_enum::TEXTURE_BUFFER || gl->is_texture(texture_name) == 0u) {
+            continue;
+          }
+          const auto resource = renodx::utils::resource::GetResourceFromView(device, details.resource_view);
+          const auto resource_desc = renodx::utils::resource::GetResourceDesc(device, resource);
+          if (resource.handle == 0u || resource_desc.type == reshade::api::resource_type::unknown || resource_desc.texture.width == 0u) {
+            continue;
+          }
+          details.resource = resource;
+          details.resource_desc = resource_desc;
+          details.original_format = resource_desc.texture.format;
+          details.resource_view_desc = renodx::utils::resource::GetResourceViewDesc(device, details.resource_view);
+          // Tracked texture, untracked view: the tracker still knows its upgrade and clone.
+          renodx::utils::resource::GetResourceInfo(resource, [&](const renodx::utils::resource::ResourceInfo& resource_info) {
+            details.clone_resource = resource_info.clone;
+            details.clone_resource_desc = resource_info.clone_desc;
+            details.is_res_upgraded = resource_info.upgraded;
+            details.is_res_cloned = resource_info.clone_enabled;
+            details.original_format = (resource_info.upgraded ? resource_info.fallback_desc.texture.format : resource_info.desc.texture.format);
+            details.is_swapchain = resource_info.is_swap_chain;
+          });
+        }
+      };
+      resolve_untracked(&draw_details.srv_binds);
+      resolve_untracked(&draw_details.uav_binds);
+    }
+    if (device->get_api() == reshade::api::device_api::d3d9) {
+      // D3D9 blending is render state, not part of a pipeline, and state blocks (Apply) and Reset change it without a
+      // ReShade event, so read it from the device at each recorded draw. A failed read or a factor without a ReShade
+      // equivalent leaves it unknown. Factor and op values follow reshade::d3d9::convert_blend_factor/convert_blend_op.
+      auto* native_device = reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(cmd_list->get_native()));
+      bool render_states_known = true;
+      const auto read_render_state = [&](D3DRENDERSTATETYPE state) -> DWORD {
+        DWORD value = 0u;
+        if (FAILED(native_device->GetRenderState(state, &value))) {
+          render_states_known = false;
+        }
+        return value;
+      };
+      const auto to_blend_factor = [&](DWORD value) -> reshade::api::blend_factor {
+        switch (value) {
+          case D3DBLEND_ZERO:           return reshade::api::blend_factor::zero;
+          case D3DBLEND_ONE:            return reshade::api::blend_factor::one;
+          case D3DBLEND_SRCCOLOR:       return reshade::api::blend_factor::source_color;
+          case D3DBLEND_INVSRCCOLOR:    return reshade::api::blend_factor::one_minus_source_color;
+          case D3DBLEND_DESTCOLOR:      return reshade::api::blend_factor::dest_color;
+          case D3DBLEND_INVDESTCOLOR:   return reshade::api::blend_factor::one_minus_dest_color;
+          case D3DBLEND_SRCALPHA:       return reshade::api::blend_factor::source_alpha;
+          case D3DBLEND_INVSRCALPHA:    return reshade::api::blend_factor::one_minus_source_alpha;
+          case D3DBLEND_DESTALPHA:      return reshade::api::blend_factor::dest_alpha;
+          case D3DBLEND_INVDESTALPHA:   return reshade::api::blend_factor::one_minus_dest_alpha;
+          case D3DBLEND_BLENDFACTOR:    return reshade::api::blend_factor::constant_color;
+          case D3DBLEND_INVBLENDFACTOR: return reshade::api::blend_factor::one_minus_constant_color;
+          case D3DBLEND_SRCALPHASAT:    return reshade::api::blend_factor::source_alpha_saturate;
+          case D3DBLEND_SRCCOLOR2:      return reshade::api::blend_factor::source1_color;
+          case D3DBLEND_INVSRCCOLOR2:   return reshade::api::blend_factor::one_minus_source1_color;
+          default:
+            // D3DBLEND_BOTHSRCALPHA / BOTHINVSRCALPHA (obsolete, set source and destination at once) and invalid values.
+            render_states_known = false;
+            return reshade::api::blend_factor::zero;
+        }
+      };
+      const auto to_blend_op = [&](DWORD value) -> reshade::api::blend_op {
+        if (value < D3DBLENDOP_ADD || value > D3DBLENDOP_MAX) {
+          render_states_known = false;
+          return reshade::api::blend_op::add;
+        }
+        return static_cast<reshade::api::blend_op>(value - D3DBLENDOP_ADD);
+      };
+
+      const bool blend_enable = read_render_state(D3DRS_ALPHABLENDENABLE) != FALSE;
+      const auto source_color_blend_factor = to_blend_factor(read_render_state(D3DRS_SRCBLEND));
+      const auto dest_color_blend_factor = to_blend_factor(read_render_state(D3DRS_DESTBLEND));
+      const auto color_blend_op = to_blend_op(read_render_state(D3DRS_BLENDOP));
+      // Without separate alpha blending, alpha uses the color factors and op.
+      auto source_alpha_blend_factor = source_color_blend_factor;
+      auto dest_alpha_blend_factor = dest_color_blend_factor;
+      auto alpha_blend_op = color_blend_op;
+      if (read_render_state(D3DRS_SEPARATEALPHABLENDENABLE) != FALSE) {
+        source_alpha_blend_factor = to_blend_factor(read_render_state(D3DRS_SRCBLENDALPHA));
+        dest_alpha_blend_factor = to_blend_factor(read_render_state(D3DRS_DESTBLENDALPHA));
+        alpha_blend_op = to_blend_op(read_render_state(D3DRS_BLENDOPALPHA));
+      }
+      const DWORD blend_factor_argb = read_render_state(D3DRS_BLENDFACTOR);
+      const std::array<DWORD, 4> render_target_write_masks = {
+          read_render_state(D3DRS_COLORWRITEENABLE),
+          read_render_state(D3DRS_COLORWRITEENABLE1),
+          read_render_state(D3DRS_COLORWRITEENABLE2),
+          read_render_state(D3DRS_COLORWRITEENABLE3),
+      };
+
+      if (render_states_known) {
+        reshade::api::blend_desc blend_desc = {};
+        // D3DRS_BLENDFACTOR is a D3DCOLOR (ARGB, 8 bits per channel).
+        blend_desc.blend_constant[0] = static_cast<float>((blend_factor_argb >> 16u) & 0xFFu) / 255.f;
+        blend_desc.blend_constant[1] = static_cast<float>((blend_factor_argb >> 8u) & 0xFFu) / 255.f;
+        blend_desc.blend_constant[2] = static_cast<float>(blend_factor_argb & 0xFFu) / 255.f;
+        blend_desc.blend_constant[3] = static_cast<float>((blend_factor_argb >> 24u) & 0xFFu) / 255.f;
+        // One blend state for every render target; D3D9 has four.
+        for (std::size_t rtv_index = 0u; rtv_index < render_target_write_masks.size(); ++rtv_index) {
+          blend_desc.blend_enable[rtv_index] = blend_enable;
+          blend_desc.source_color_blend_factor[rtv_index] = source_color_blend_factor;
+          blend_desc.dest_color_blend_factor[rtv_index] = dest_color_blend_factor;
+          blend_desc.color_blend_op[rtv_index] = color_blend_op;
+          blend_desc.source_alpha_blend_factor[rtv_index] = source_alpha_blend_factor;
+          blend_desc.dest_alpha_blend_factor[rtv_index] = dest_alpha_blend_factor;
+          blend_desc.alpha_blend_op[rtv_index] = alpha_blend_op;
+          blend_desc.render_target_write_mask[rtv_index] = static_cast<uint8_t>(render_target_write_masks[rtv_index] & 0xFu);
+        }
+        draw_details.blend_desc = blend_desc;
+      }
+
+      // Fixed-function texture stages, for draws the game issued without a pixel shader. An add-on that draws one with its
+      // own shader binds it without a ReShade event, so the game's binding decides and the device's is only flagged.
+      const bool game_pixel_shader_bound = std::ranges::any_of(get_bound_shaders().shaders, [](const auto& bound) {
+        return bound.stage == reshade::api::pipeline_stage::pixel_shader;
+      });
+      // Every read below checks its result: a failed read leaves its field (or the whole fixedFunction) out instead of
+      // reporting the zero it left behind.
+      if (!game_pixel_shader_bound) {
+        bool fixed_function_known = true;
+        const auto read_stage_state = [&](DWORD stage, D3DTEXTURESTAGESTATETYPE state) -> DWORD {
+          DWORD value = 0u;
+          if (FAILED(native_device->GetTextureStageState(stage, state, &value))) {
+            fixed_function_known = false;
+          }
+          return value;
+        };
+        D3D9FixedFunction fixed_function = {};
+        // D3D9 has at most eight texture blending stages.
+        for (DWORD stage = 0u; stage < 8u && fixed_function_known; ++stage) {
+          const DWORD color_op = read_stage_state(stage, D3DTSS_COLOROP);
+          if (!fixed_function_known || color_op == D3DTOP_DISABLE) break;
+          fixed_function.stages.push_back(D3D9TextureStage{
+              .stage = stage,
+              .color_op = color_op,
+              .color_arg0 = read_stage_state(stage, D3DTSS_COLORARG0),
+              .color_arg1 = read_stage_state(stage, D3DTSS_COLORARG1),
+              .color_arg2 = read_stage_state(stage, D3DTSS_COLORARG2),
+              .alpha_op = read_stage_state(stage, D3DTSS_ALPHAOP),
+              .alpha_arg0 = read_stage_state(stage, D3DTSS_ALPHAARG0),
+              .alpha_arg1 = read_stage_state(stage, D3DTSS_ALPHAARG1),
+              .alpha_arg2 = read_stage_state(stage, D3DTSS_ALPHAARG2),
+              .result_arg = read_stage_state(stage, D3DTSS_RESULTARG),
+              .constant = read_stage_state(stage, D3DTSS_CONSTANT),
+              .bump_luminance_scale = std::bit_cast<float>(read_stage_state(stage, D3DTSS_BUMPENVLSCALE)),
+              .bump_luminance_offset = std::bit_cast<float>(read_stage_state(stage, D3DTSS_BUMPENVLOFFSET)),
+          });
+        }
+        DWORD specular_enable = FALSE;
+        if (FAILED(native_device->GetRenderState(D3DRS_TEXTUREFACTOR, &fixed_function.texture_factor))
+            || FAILED(native_device->GetRenderState(D3DRS_SPECULARENABLE, &specular_enable))) {
+          fixed_function_known = false;
+        }
+        fixed_function.specular_enable = specular_enable != FALSE;
+        Microsoft::WRL::ComPtr<IDirect3DPixelShader9> device_pixel_shader;
+        if (SUCCEEDED(native_device->GetPixelShader(&device_pixel_shader))) {
+          fixed_function.device_pixel_shader_bound = (device_pixel_shader != nullptr);
+        } else {
+          fixed_function_known = false;
+        }
+        if (fixed_function_known) {
+          draw_details.d3d9_fixed_function = std::move(fixed_function);
+        }
+      }
+
+      // What a port of the draw has to reproduce beyond its shaders. The runtime can report an FVF derived from a
+      // declaration and a declaration generated from an FVF, so both are kept as the device reports them.
+      {
+        D3D9DrawState state = {};
+        if (FAILED(native_device->GetFVF(&state.fvf))) {
+          state.fvf = 0u;
+        }
+        Microsoft::WRL::ComPtr<IDirect3DVertexDeclaration9> vertex_declaration;
+        if (SUCCEEDED(native_device->GetVertexDeclaration(&vertex_declaration)) && vertex_declaration != nullptr) {
+          std::array<D3DVERTEXELEMENT9, MAXD3DDECLLENGTH + 1> elements = {};
+          UINT element_count = static_cast<UINT>(elements.size());
+          if (SUCCEEDED(vertex_declaration->GetDeclaration(elements.data(), &element_count))) {
+            for (UINT index = 0u; index < element_count && elements[index].Stream != 0xFFu; ++index) {
+              state.vertex_elements.push_back(elements[index]);
+            }
+          }
+        }
+        DWORD alpha_test_enable = FALSE;
+        if (SUCCEEDED(native_device->GetRenderState(D3DRS_ALPHATESTENABLE, &alpha_test_enable)) && alpha_test_enable != FALSE) {
+          DWORD alpha_function = D3DCMP_ALWAYS;
+          DWORD alpha_reference = 0u;
+          if (SUCCEEDED(native_device->GetRenderState(D3DRS_ALPHAFUNC, &alpha_function))
+              && SUCCEEDED(native_device->GetRenderState(D3DRS_ALPHAREF, &alpha_reference))) {
+            state.alpha_test = std::pair(alpha_function, alpha_reference);
+          }
+        }
+        constexpr std::array<D3DTEXTURESTAGESTATETYPE, 4> BUMP_MATRIX_STATES = {
+            D3DTSS_BUMPENVMAT00, D3DTSS_BUMPENVMAT01, D3DTSS_BUMPENVMAT10, D3DTSS_BUMPENVMAT11};
+        // A vertex shader ignores D3DTSS_TEXCOORDINDEX and the texture matrices; D3DTTFF_PROJECTED still applies to ps_1_x.
+        // The device's binding decides, since any vertex shader (an add-on's, or one the snapshot did not identify) does;
+        // when that read fails, the vertex shader the snapshot recorded for the draw.
+        Microsoft::WRL::ComPtr<IDirect3DVertexShader9> device_vertex_shader;
+        bool vertex_shader_bound = false;
+        if (SUCCEEDED(native_device->GetVertexShader(&device_vertex_shader))) {
+          vertex_shader_bound = (device_vertex_shader != nullptr);
+        } else {
+          vertex_shader_bound = std::ranges::any_of(get_bound_shaders().shaders, [](const auto& bound) {
+            return bound.stage == reshade::api::pipeline_stage::vertex_shader;
+          });
+        }
+        for (DWORD stage = 0u; stage < 8u; ++stage) {
+          if (!vertex_shader_bound) {
+            DWORD texture_coordinate_index = stage;
+            if (SUCCEEDED(native_device->GetTextureStageState(stage, D3DTSS_TEXCOORDINDEX, &texture_coordinate_index))
+                && texture_coordinate_index != stage) {
+              state.texture_coordinate_indexes.push_back({.stage = stage, .value = texture_coordinate_index});
+            }
+          }
+          DWORD transform_flags = D3DTTFF_DISABLE;
+          if (SUCCEEDED(native_device->GetTextureStageState(stage, D3DTSS_TEXTURETRANSFORMFLAGS, &transform_flags))
+              && transform_flags != D3DTTFF_DISABLE) {
+            D3D9DrawState::TextureTransform transform = {.stage = stage, .flags = transform_flags};
+            D3DMATRIX matrix = {};
+            if (vertex_shader_bound) {
+              state.texture_transforms.push_back(transform);
+            } else if (SUCCEEDED(native_device->GetTransform(static_cast<D3DTRANSFORMSTATETYPE>(D3DTS_TEXTURE0 + stage), &matrix))) {
+              transform.matrix = matrix;
+              state.texture_transforms.push_back(transform);
+            }
+          }
+          std::array<DWORD, BUMP_MATRIX_STATES.size()> bump_matrix = {};
+          bool bump_matrix_known = true;
+          for (std::size_t index = 0u; index < BUMP_MATRIX_STATES.size(); ++index) {
+            if (FAILED(native_device->GetTextureStageState(stage, BUMP_MATRIX_STATES[index], &bump_matrix[index]))) {
+              bump_matrix_known = false;
+            }
+          }
+          D3D9DrawState::BumpEnvironment bump_environment = {.stage = stage};
+          if (bump_matrix_known && std::ranges::any_of(bump_matrix, [](DWORD entry) { return entry != 0u; })
+              && SUCCEEDED(native_device->GetSamplerState(stage, D3DSAMP_ADDRESSU, &bump_environment.address_u))) {
+            std::ranges::transform(bump_matrix, bump_environment.matrix.begin(), [](DWORD entry) {
+              return std::bit_cast<float>(entry);
+            });
+            state.bump_environments.push_back(bump_environment);
+          }
+        }
+        DWORD srgb_write_enable = FALSE;
+        if (SUCCEEDED(native_device->GetRenderState(D3DRS_SRGBWRITEENABLE, &srgb_write_enable))) {
+          state.srgb_write_enable = (srgb_write_enable != FALSE);
+        }
+        // Filters and sRGB decode of the pixel shader samplers that have a texture bound, unless both filters are
+        // D3DTEXF_POINT (the default) and D3DSAMP_SRGBTEXTURE is off (the default).
+        for (DWORD sampler = 0u; sampler < 16u; ++sampler) {
+          Microsoft::WRL::ComPtr<IDirect3DBaseTexture9> texture;
+          if (FAILED(native_device->GetTexture(sampler, &texture)) || texture == nullptr) continue;
+          D3D9DrawState::SamplerFilter filter = {.sampler = sampler, .mag_filter = D3DTEXF_POINT, .min_filter = D3DTEXF_POINT};
+          DWORD srgb_texture = FALSE;
+          if (FAILED(native_device->GetSamplerState(sampler, D3DSAMP_MAGFILTER, &filter.mag_filter))
+              || FAILED(native_device->GetSamplerState(sampler, D3DSAMP_MINFILTER, &filter.min_filter))
+              || FAILED(native_device->GetSamplerState(sampler, D3DSAMP_SRGBTEXTURE, &srgb_texture))) {
+            continue;
+          }
+          filter.srgb_texture = (srgb_texture != FALSE);
+          if (filter.mag_filter == D3DTEXF_POINT && filter.min_filter == D3DTEXF_POINT && !filter.srgb_texture) continue;
+          state.sampler_filters.push_back(filter);
+        }
+        draw_details.d3d9_state = std::move(state);
+      }
+    } else if (device->get_api() == reshade::api::device_api::opengl && draw_method != DrawDetails::DrawMethods::DISPATCH) {
+      // OpenGL blending is context state, not part of a pipeline, so read it from the current context at each recorded
+      // draw (the draw event runs on the thread that issued the draw, with its context current). Without a current context
+      // or the entry points it stays unknown. Factor, op and logic-op values follow
+      // reshade::opengl::convert_blend_factor/convert_blend_op/convert_logic_op.
+      namespace gl_enum = renodx::addons::devkit::mcp::watch_region::gl_enum;
+      const auto* gl = renodx::addons::devkit::mcp::watch_region::GetOpenGLFunctions();
+      int max_draw_buffers = 0;
+      if (gl != nullptr && gl->get_current_context() != nullptr) {
+        gl->get_integerv(gl_enum::MAX_DRAW_BUFFERS, &max_draw_buffers);
+      }
+      if (max_draw_buffers > 0) {
+        bool blend_state_known = true;
+        const auto read_indexed = [&](unsigned int name, unsigned int index) -> unsigned int {
+          int value = 0;
+          gl->get_integeri_v(name, index, &value);
+          return static_cast<unsigned int>(value);
+        };
+        const auto to_blend_factor = [&](unsigned int value) -> reshade::api::blend_factor {
+          switch (value) {
+            case gl_enum::ZERO:                     return reshade::api::blend_factor::zero;
+            case gl_enum::ONE:                      return reshade::api::blend_factor::one;
+            case gl_enum::SRC_COLOR:                return reshade::api::blend_factor::source_color;
+            case gl_enum::ONE_MINUS_SRC_COLOR:      return reshade::api::blend_factor::one_minus_source_color;
+            case gl_enum::DST_COLOR:                return reshade::api::blend_factor::dest_color;
+            case gl_enum::ONE_MINUS_DST_COLOR:      return reshade::api::blend_factor::one_minus_dest_color;
+            case gl_enum::SRC_ALPHA:                return reshade::api::blend_factor::source_alpha;
+            case gl_enum::ONE_MINUS_SRC_ALPHA:      return reshade::api::blend_factor::one_minus_source_alpha;
+            case gl_enum::DST_ALPHA:                return reshade::api::blend_factor::dest_alpha;
+            case gl_enum::ONE_MINUS_DST_ALPHA:      return reshade::api::blend_factor::one_minus_dest_alpha;
+            case gl_enum::CONSTANT_COLOR:           return reshade::api::blend_factor::constant_color;
+            case gl_enum::ONE_MINUS_CONSTANT_COLOR: return reshade::api::blend_factor::one_minus_constant_color;
+            case gl_enum::CONSTANT_ALPHA:           return reshade::api::blend_factor::constant_alpha;
+            case gl_enum::ONE_MINUS_CONSTANT_ALPHA: return reshade::api::blend_factor::one_minus_constant_alpha;
+            case gl_enum::SRC_ALPHA_SATURATE:       return reshade::api::blend_factor::source_alpha_saturate;
+            case gl_enum::SRC1_COLOR:               return reshade::api::blend_factor::source1_color;
+            case gl_enum::ONE_MINUS_SRC1_COLOR:     return reshade::api::blend_factor::one_minus_source1_color;
+            case gl_enum::SRC1_ALPHA:               return reshade::api::blend_factor::source1_alpha;
+            case gl_enum::ONE_MINUS_SRC1_ALPHA:     return reshade::api::blend_factor::one_minus_source1_alpha;
+            default:
+              blend_state_known = false;
+              return reshade::api::blend_factor::zero;
+          }
+        };
+        const auto to_blend_op = [&](unsigned int value) -> reshade::api::blend_op {
+          switch (value) {
+            case gl_enum::FUNC_ADD:              return reshade::api::blend_op::add;
+            case gl_enum::FUNC_SUBTRACT:         return reshade::api::blend_op::subtract;
+            case gl_enum::FUNC_REVERSE_SUBTRACT: return reshade::api::blend_op::reverse_subtract;
+            case gl_enum::MIN:                   return reshade::api::blend_op::min;
+            case gl_enum::MAX:                   return reshade::api::blend_op::max;
+            default:
+              blend_state_known = false;
+              return reshade::api::blend_op::add;
+          }
+        };
+
+        reshade::api::blend_desc blend_desc = {};
+        blend_desc.alpha_to_coverage_enable = gl->is_enabled(gl_enum::SAMPLE_ALPHA_TO_COVERAGE) != 0u;
+        gl->get_floatv(gl_enum::BLEND_COLOR, blend_desc.blend_constant);
+        // The logic op is one context-wide setting.
+        const bool logic_op_enable = gl->is_enabled(gl_enum::COLOR_LOGIC_OP) != 0u;
+        int logic_op_mode = 0;
+        gl->get_integerv(gl_enum::LOGIC_OP_MODE, &logic_op_mode);
+        if (logic_op_mode < static_cast<int>(gl_enum::CLEAR) || logic_op_mode > static_cast<int>(gl_enum::SET)) {
+          blend_state_known = false;
+        }
+        const auto logic_op = static_cast<reshade::api::logic_op>(logic_op_mode - static_cast<int>(gl_enum::CLEAR));
+        // GL indexes blend state by draw buffer slot (glDrawBuffers), while ReShade reports render targets by color
+        // attachment, so each slot's state goes to the attachment it writes; the default framebuffer has only index 0.
+        // Attachments no slot writes keep blending off and get an empty write mask. Two slots on one index are only possible
+        // on a stereo default framebuffer; the last slot wins.
+        std::ranges::fill(blend_desc.render_target_write_mask, uint8_t{0u});
+        constexpr unsigned int MAX_RTV_COUNT = std::size(reshade::api::blend_desc{}.blend_enable);
+        const auto draw_buffer_count = std::min<unsigned int>(MAX_RTV_COUNT, max_draw_buffers);
+        for (unsigned int draw_buffer = 0u; draw_buffer < draw_buffer_count; ++draw_buffer) {
+          int written_buffer = 0;
+          gl->get_integerv(gl_enum::DRAW_BUFFER0 + draw_buffer, &written_buffer);
+          const auto written = static_cast<unsigned int>(written_buffer);
+          unsigned int rtv_index = 0u;
+          if (written >= gl_enum::COLOR_ATTACHMENT0 && written < gl_enum::COLOR_ATTACHMENT0 + MAX_RTV_COUNT) {
+            rtv_index = written - gl_enum::COLOR_ATTACHMENT0;
+          } else if (written < gl_enum::FRONT_LEFT || written > gl_enum::FRONT_AND_BACK) {
+            // GL_NONE, or an attachment beyond the eight ReShade reports.
+            continue;
+          }
+          blend_desc.blend_enable[rtv_index] = gl->is_enabledi(gl_enum::BLEND, draw_buffer) != 0u;
+          blend_desc.source_color_blend_factor[rtv_index] = to_blend_factor(read_indexed(gl_enum::BLEND_SRC_RGB, draw_buffer));
+          blend_desc.dest_color_blend_factor[rtv_index] = to_blend_factor(read_indexed(gl_enum::BLEND_DST_RGB, draw_buffer));
+          blend_desc.color_blend_op[rtv_index] = to_blend_op(read_indexed(gl_enum::BLEND_EQUATION_RGB, draw_buffer));
+          blend_desc.source_alpha_blend_factor[rtv_index] = to_blend_factor(read_indexed(gl_enum::BLEND_SRC_ALPHA, draw_buffer));
+          blend_desc.dest_alpha_blend_factor[rtv_index] = to_blend_factor(read_indexed(gl_enum::BLEND_DST_ALPHA, draw_buffer));
+          blend_desc.alpha_blend_op[rtv_index] = to_blend_op(read_indexed(gl_enum::BLEND_EQUATION_ALPHA, draw_buffer));
+          blend_desc.logic_op_enable[rtv_index] = logic_op_enable;
+          blend_desc.logic_op[rtv_index] = logic_op;
+          std::array<unsigned char, 4> write_mask = {};
+          gl->get_booleani_v(gl_enum::COLOR_WRITEMASK, draw_buffer, write_mask.data());
+          blend_desc.render_target_write_mask[rtv_index] = static_cast<uint8_t>(
+              (write_mask[0] != 0u ? 0x1u : 0u) | (write_mask[1] != 0u ? 0x2u : 0u)
+              | (write_mask[2] != 0u ? 0x4u : 0u) | (write_mask[3] != 0u ? 0x8u : 0u));
+        }
+        if (blend_state_known) {
+          draw_details.blend_desc = blend_desc;
+        }
+      }
+    } else {
+      draw_details.blend_desc = command_list_data->blend_desc;
+    }
 
     std::unique_lock lock(device_data->mutex);
     struct CachedResourceViewDetails {
@@ -5026,7 +9684,7 @@ bool OnDraw(reshade::api::command_list* cmd_list, DrawDetails::DrawMethods draw_
     for (const auto& [stage, shader_hash] : active_shaders.shaders) {
       ShaderDetails* shader_details = nullptr;
 
-      if (skip_draw_count != 0) {
+      if (skip_draw_count.load(std::memory_order_relaxed) != 0u) {
         if (auto pair = device_data->shader_details.find(shader_hash);
             pair != device_data->shader_details.end()) {
           shader_details = &pair->second;
@@ -5046,9 +9704,104 @@ bool OnDraw(reshade::api::command_list* cmd_list, DrawDetails::DrawMethods draw_
             GetResourceBindsForShaderDetails(device, device_data, shader_details);
           }
           draw_details.resource_binds = shader_details->resource_binds;
+          draw_details.constant_variables = shader_details->constant_variables;
         }
       }
 
+      // D3D9 float constants as the device holds them at the draw, whoever set them and whenever: pushes only cover calls
+      // made during snapshot frames, and none of a vertex shader's. They replace the pushed float registers (the int and
+      // bool ones stay pushed) over the shader's constant table, or its shader model's registers without one, and every
+      // register the game pushed. Words follow the push layout: register cN at word 4 * N.
+      if (device->get_api() == reshade::api::device_api::d3d9
+          && (stage == reshade::api::pipeline_stage::pixel_shader || stage == reshade::api::pipeline_stage::vertex_shader)) {
+        if (shader_details == nullptr) {
+          shader_details = device_data->GetShaderDetails(shader_hash);
+        }
+        // A shader bound before the snapshot frame never went through the snapshot's bind path, which decodes the
+        // version that the constant table parse and the register range need.
+        if (!shader_details->program_version.has_value()) {
+          try {
+            EnsureShaderDataForShaderDetails(device, shader_details);
+            shader_details->program_version =
+                renodx::utils::shader::compiler::directx::DecodeShaderVersion(shader_details->shader_data);
+          } catch (const std::exception&) {
+            // Bytecode not loadable or not decodable: left unknown, the largest register range applies.
+          }
+        }
+        if (!shader_details->resource_binds.has_value()) {
+          GetResourceBindsForShaderDetails(device, device_data, shader_details);
+        }
+        const bool is_pixel_shader = (stage == reshade::api::pipeline_stage::pixel_shader);
+        if (is_pixel_shader) {
+          draw_details.resource_binds = shader_details->resource_binds;
+          draw_details.constant_variables = shader_details->constant_variables;
+        } else {
+          draw_details.vertex_constant_variables = shader_details->constant_variables;
+        }
+        // ReShade's D3D9 layout pushes vertex shader float/int/bool registers at parameters 2/3/4, pixel at 5/6/7.
+        const uint32_t float_layout_param = (is_pixel_shader ? 5u : 2u);
+        const auto shader_stage = (is_pixel_shader ? reshade::api::shader_stage::pixel : reshade::api::shader_stage::vertex);
+        uint64_t register_count = 0u;
+        bool has_constant_table = false;
+        if (shader_details->constant_variables != nullptr) {
+          for (const auto& variable : *shader_details->constant_variables) {
+            if (variable.register_set != ConstantVariable::RegisterSet::FLOAT4) continue;
+            has_constant_table = true;
+            register_count = std::max<uint64_t>(register_count, (static_cast<uint64_t>(variable.first_word) + variable.word_count + 3u) / 4u);
+          }
+        }
+        // Float registers per shader model: ps_1_x 8, ps_2_x 32, ps_3_0 224; vs_1_1 96, vs_2_x and vs_3_0 256. An
+        // unknown version takes the largest.
+        uint64_t model_register_count = (is_pixel_shader ? 224u : 256u);
+        if (shader_details->program_version.has_value()) {
+          const auto major = shader_details->program_version->GetMajor();
+          if (is_pixel_shader) {
+            model_register_count = (major <= 1u ? 8u : (major == 2u ? 32u : 224u));
+          } else {
+            model_register_count = (major <= 1u ? 96u : 256u);
+          }
+        }
+        // A replacement (a game mod's or a live file) can read registers the original's table does not list, such as
+        // constants an add-on injects with its own Set*ShaderConstantF calls, which raise no push event.
+        if (!has_constant_table || !shader_details->addon_shader.empty() || shader_details->HasCompiledDiskShader()) {
+          register_count = std::max(register_count, model_register_count);
+        }
+        // Every D3D9 push goes to ReShade's one global layout, so any pushed key names it; 0 until the game pushes.
+        uint64_t layout_handle = 0u;
+        for (const auto& [push_constant_key, pushed] : command_list_data->push_constants) {
+          const auto& [pushed_layout_handle, pushed_layout_param, pushed_stages, pushed_gl_program] = push_constant_key;
+          layout_handle = pushed_layout_handle;
+          if (pushed_layout_param == float_layout_param && pushed_stages == shader_stage) {
+            register_count = std::max<uint64_t>(register_count, (pushed.values.size() + 3u) / 4u);
+          }
+        }
+        const uint64_t max_registers = MAX_CAPTURED_PUSH_CONSTANT_VALUES / 4u;
+        const bool values_truncated = register_count > max_registers;
+        register_count = std::min(register_count, max_registers);
+        if (register_count != 0u) {
+          auto* native_device = reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(cmd_list->get_native()));
+          std::vector<float> registers(register_count * 4u);
+          HRESULT result = E_FAIL;
+          if (is_pixel_shader) {
+            result = native_device->GetPixelShaderConstantF(0u, registers.data(), static_cast<UINT>(register_count));
+          } else {
+            result = native_device->GetVertexShaderConstantF(0u, registers.data(), static_cast<UINT>(register_count));
+          }
+          if (SUCCEEDED(result)) {
+            std::vector<uint32_t> values(registers.size());
+            std::ranges::transform(registers, values.begin(), [](float value) { return std::bit_cast<uint32_t>(value); });
+            // Inserted before the pushed values are copied, whose emplace then keeps it for the same key.
+            draw_details.push_constants[{layout_handle, float_layout_param, shader_stage, 0u}] = PushConstantValues{
+                .first_written = 0u,
+                .values = std::move(values),
+                .written = std::vector<bool>(registers.size(), true),
+                .values_truncated = values_truncated,
+                .named_by = ConstantVariableSource{.register_set = ConstantVariable::RegisterSet::FLOAT4},
+                .read_from_device = true,
+            };
+          }
+        }
+      }
     }
     for (const auto& pipeline_details : active_shaders.pipelines) {
       draw_details.pipeline_binds.push_back(pipeline_details);
@@ -5059,6 +9812,10 @@ bool OnDraw(reshade::api::command_list* cmd_list, DrawDetails::DrawMethods draw_
         draw_method == DrawDetails::DrawMethods::DISPATCH
             ? reshade::api::pipeline_stage::compute_shader
             : reshade::api::pipeline_stage::pixel_shader);
+    const auto device_api = device->get_api();
+    // The root signature / pipeline layout bound for this draw's bind point (D3D12 and Vulkan), used below to drop root
+    // and push constants pushed for another layout.
+    std::optional<uint64_t> bound_layout_handle = std::nullopt;
     if (bound_pipeline.handle != 0u) {
       auto* pipeline_shader_details = renodx::utils::shader::GetPipelineShaderDetails(bound_pipeline);
       if (pipeline_shader_details != nullptr) {
@@ -5070,6 +9827,12 @@ bool OnDraw(reshade::api::command_list* cmd_list, DrawDetails::DrawMethods draw_
         if (!descriptor_table_state.has_value()) return false;
         const auto& bound_pipeline_layout = descriptor_table_state->layout;
         const auto& bound_descriptor_tables = descriptor_table_state->tables;
+        // utils::state only knows this layout once descriptor tables were bound with it (0 after a root signature change
+        // without tables); then no layout filter is applied.
+        if ((device_api == reshade::api::device_api::d3d12 || device_api == reshade::api::device_api::vulkan)
+            && bound_pipeline_layout.handle != 0u) {
+          bound_layout_handle = bound_pipeline_layout.handle;
+        }
         if (bound_pipeline_layout == pipeline_shader_details->layout) {
           const bool has_reflected_resource_binds = draw_details.resource_binds.has_value() && !draw_details.resource_binds->empty();
           auto* descriptor_data = renodx::utils::data::Get<renodx::utils::descriptor::DeviceData>(device);
@@ -5259,6 +10022,238 @@ bool OnDraw(reshade::api::command_list* cmd_list, DrawDetails::DrawMethods draw_
       }
     }
 
+    // Constant values, after the descriptor-table walk above has added the constant buffers bound through tables. They are
+    // kept only for what the active shader reads (every bound buffer when its bindings are not reflected), with caps so
+    // that a snapshot of thousands of draws stays small.
+    const bool has_reflected_shader_binds = draw_details.resource_binds.has_value() && !draw_details.resource_binds->empty();
+    // D3D12 and Vulkan games write constant buffers through persistent maps or copies, which the CPU-side cache never
+    // sees, so D3D12 buffers are mapped and read by the Devkit while the draw is recorded (OnDraw runs at record time), when games
+    // usually have written its constants already; after execution a ring allocator may have reused them. Vulkan memory
+    // the game already mapped cannot be mapped again, and copies are not allowed inside the render passes draws are
+    // recorded in, so Vulkan ranges are only noted here and copied once the snapshot frame ends (OnPresent).
+    switch (device_api) {
+      case reshade::api::device_api::d3d12:
+        draw_details.constant_buffer_values_source = DrawDetails::ConstantBufferValuesSource::CPU_MAPPED;
+        break;
+      case reshade::api::device_api::vulkan:
+        draw_details.constant_buffer_values_source = DrawDetails::ConstantBufferValuesSource::GPU_COPY;
+        break;
+      default:
+        draw_details.constant_buffer_values_source = DrawDetails::ConstantBufferValuesSource::CPU_CACHE;
+        break;
+    }
+    for (const auto& [slot_space, buffer_range] : draw_details.constants) {
+      if (buffer_range.buffer.handle == 0u) continue;
+      const auto& [slot, space] = slot_space;
+      if (has_reflected_shader_binds
+          && !IsResourceBindUsedByShader(draw_details.resource_binds, ResourceBind::BindType::CBV, slot, space)) {
+        continue;
+      }
+      const auto captured_size = std::min(buffer_range.size, MAX_CAPTURED_CONSTANT_BUFFER_BYTES);
+      if (draw_details.constant_buffer_values_source == DrawDetails::ConstantBufferValuesSource::CPU_CACHE) {
+        draw_details.constant_buffer_bytes[slot_space] = renodx::utils::constants::GetResourceCacheRange(
+            buffer_range.buffer,
+            buffer_range.offset,
+            captured_size);
+        continue;
+      }
+      if (draw_details.constant_buffer_values_source == DrawDetails::ConstantBufferValuesSource::GPU_COPY) {
+        draw_details.constant_buffer_bytes.emplace(slot_space, std::nullopt);
+        continue;
+      }
+      // The entry starts as std::nullopt (not CPU readable) and gets bytes only after a successful read.
+      auto& captured_bytes = draw_details.constant_buffer_bytes[slot_space];
+      const auto snapshot_bytes_key = std::make_tuple(
+          buffer_range.buffer.handle, buffer_range.offset, captured_size, draw_details.cmd_list_recording);
+      if (const auto snapshot_bytes = device_data->snapshot_mapped_constant_buffer_bytes.find(snapshot_bytes_key);
+          snapshot_bytes != device_data->snapshot_mapped_constant_buffer_bytes.end()) {
+        const auto& [range_key, range_bytes] = *snapshot_bytes;
+        captured_bytes = range_bytes;
+        continue;
+      }
+      // Cached descriptor heaps can still hold views of released resources, so only a tracked, live buffer is touched.
+      // Map on a default heap or a reserved resource (heap unknown) fails and is a debug-layer error, so it is not tried
+      // (a custom heap without CPU access still is). A release on another thread between this check and Map is not
+      // guarded; the window is short and only open during snapshots.
+      std::optional<reshade::api::resource_desc> buffer_desc = std::nullopt;
+      renodx::utils::resource::GetResourceInfo(
+          buffer_range.buffer,
+          [&buffer_desc](const renodx::utils::resource::ResourceInfo& resource_info) {
+            if (resource_info.destroyed) return;
+            buffer_desc = resource_info.desc;
+          });
+      if (!buffer_desc.has_value() || buffer_desc->type != reshade::api::resource_type::buffer) continue;
+      if (buffer_desc->heap == reshade::api::memory_heap::gpu_only
+          || buffer_desc->heap == reshade::api::memory_heap::unknown) {
+        continue;
+      }
+      const auto buffer_size = buffer_desc->buffer.size;
+      if (buffer_range.offset >= buffer_size) continue;
+      // Root constant buffer views arrive with size UINT64_MAX: the read stops at the end of the buffer.
+      const auto read_size = std::min(captured_size, buffer_size - buffer_range.offset);
+      if (read_size == 0u) continue;
+      // D3D12 Map is reference-counted, so mapping a buffer the game keeps mapped is legal. ReShade's own map call reaches
+      // the unhooked Map, so no map events fire.
+      void* mapped_data = nullptr;
+      if (!device->map_buffer_region(
+              buffer_range.buffer, buffer_range.offset, read_size, reshade::api::map_access::read_only, &mapped_data)) {
+        continue;
+      }
+      if (renodx::utils::resource::IsReadableMemory(mapped_data, static_cast<size_t>(read_size))) {
+        const auto* mapped_bytes = static_cast<const uint8_t*>(mapped_data);
+        captured_bytes = std::vector<uint8_t>(mapped_bytes, mapped_bytes + static_cast<size_t>(read_size));
+        device_data->snapshot_mapped_constant_buffer_bytes.emplace(snapshot_bytes_key, captured_bytes.value());
+      }
+      device->unmap_buffer_region(buffer_range.buffer);
+    }
+
+    const auto active_stage = (draw_method == DrawDetails::DrawMethods::DISPATCH
+                                   ? reshade::api::shader_stage::compute
+                                   : reshade::api::shader_stage::pixel);
+    // OpenGL uniform values are program state, kept per program current at each glUniform* call: only the draw's
+    // program's values apply, and that program's active uniforms name them. glProgramUniform* never reaches the Devkit.
+    int gl_program = 0;
+    if (device_api == reshade::api::device_api::opengl) {
+      namespace gl_enum = renodx::addons::devkit::mcp::watch_region::gl_enum;
+      const auto* gl = renodx::addons::devkit::mcp::watch_region::GetOpenGLFunctions();
+      if (gl != nullptr && gl->get_current_context() != nullptr) {
+        gl->get_integerv(gl_enum::CURRENT_PROGRAM, &gl_program);
+      }
+      if (gl_program != 0) {
+        const auto program = static_cast<uint32_t>(gl_program);
+        auto& program_uniforms = device_data->gl_program_uniforms[program];
+        if (program_uniforms == nullptr) {
+          // A program whose last link failed can stay current with its old executable, but glGetUniformLocation would
+          // raise GL_INVALID_OPERATION in the game's context: no names then.
+          int link_status = 0;
+          int uniform_count = 0;
+          int max_name_length = 0;
+          gl->get_programiv(program, gl_enum::LINK_STATUS, &link_status);
+          if (link_status != 0) {
+            gl->get_programiv(program, gl_enum::ACTIVE_UNIFORMS, &uniform_count);
+          }
+          gl->get_programiv(program, gl_enum::ACTIVE_UNIFORM_MAX_LENGTH, &max_name_length);
+          std::string name_buffer(std::max(max_name_length, 1), '\0');
+          std::vector<ConstantVariable> constant_variables;
+          for (int uniform_index = 0; uniform_index < uniform_count; ++uniform_index) {
+            int name_length = 0;
+            int array_size = 0;
+            unsigned int type = 0u;
+            gl->get_active_uniform(
+                program, static_cast<unsigned int>(uniform_index), static_cast<int>(name_buffer.size()),
+                &name_length, &array_size, &type, name_buffer.data());
+            if (name_length <= 0) continue;
+            std::string name(name_buffer.data(), static_cast<size_t>(name_length));
+            // Uniform block members and built-ins have no location; glUniform* never sets them.
+            const int location = gl->get_uniform_location(program, name.c_str());
+            if (location < 0) continue;
+            // ReShade packs each call's values from word 4 * location: components times array elements.
+            uint32_t component_count = 1u;
+            switch (type) {
+              case gl_enum::FLOAT_VEC2:
+              case gl_enum::INT_VEC2:
+              case gl_enum::BOOL_VEC2:
+              case gl_enum::UNSIGNED_INT_VEC2:
+                component_count = 2u;
+                break;
+              case gl_enum::FLOAT_VEC3:
+              case gl_enum::INT_VEC3:
+              case gl_enum::BOOL_VEC3:
+              case gl_enum::UNSIGNED_INT_VEC3:
+                component_count = 3u;
+                break;
+              case gl_enum::FLOAT_VEC4:
+              case gl_enum::INT_VEC4:
+              case gl_enum::BOOL_VEC4:
+              case gl_enum::UNSIGNED_INT_VEC4:
+              case gl_enum::FLOAT_MAT2:
+                component_count = 4u;
+                break;
+              case gl_enum::FLOAT_MAT2X3:
+              case gl_enum::FLOAT_MAT3X2:
+                component_count = 6u;
+                break;
+              case gl_enum::FLOAT_MAT2X4:
+              case gl_enum::FLOAT_MAT4X2:
+                component_count = 8u;
+                break;
+              case gl_enum::FLOAT_MAT3:
+                component_count = 9u;
+                break;
+              case gl_enum::FLOAT_MAT3X4:
+              case gl_enum::FLOAT_MAT4X3:
+                component_count = 12u;
+                break;
+              case gl_enum::FLOAT_MAT4:
+                component_count = 16u;
+                break;
+              default:
+                break;
+            }
+            constant_variables.push_back(ConstantVariable{
+                .register_set = ConstantVariable::RegisterSet::UNIFORM_LOCATION,
+                .first_word = static_cast<uint32_t>(location) * 4u,
+                .word_count = component_count * static_cast<uint32_t>(std::max(array_size, 1)),
+                .name = std::move(name),
+            });
+          }
+          program_uniforms = std::make_shared<const std::vector<ConstantVariable>>(std::move(constant_variables));
+        }
+        draw_details.constant_variables = program_uniforms;
+      }
+    }
+
+    // D3D12 root arguments and Vulkan push constants belong to the bound layout; values pushed for an earlier one are stale.
+    // D3D9 and OpenGL push into one global layout.
+    for (const auto& [push_constant_key, pushed] : command_list_data->push_constants) {
+      const auto& [layout_handle, layout_param, stages, pushed_gl_program] = push_constant_key;
+      if (!renodx::utils::bitwise::HasAnyFlag(stages, active_stage)) continue;
+      if (bound_layout_handle.has_value() && layout_handle != bound_layout_handle.value()) continue;
+      if (pushed_gl_program != static_cast<uint32_t>(gl_program)) continue;
+      const auto captured_end = std::min<size_t>(pushed.values.size(), pushed.first_written + MAX_CAPTURED_PUSH_CONSTANT_VALUES);
+      // D3D9 pixel shader constants arrive at layout parameters 5/6/7 for the float/int/bool registers; D3D12 root
+      // constants at their root parameter, which the root signature maps to a cbuffer register and space (word = the
+      // 32-bit value offset, as SetGraphicsRoot32BitConstants addresses it).
+      std::optional<ConstantVariableSource> named_by = std::nullopt;
+      switch (device_api) {
+        case reshade::api::device_api::d3d9:
+          if (stages == reshade::api::shader_stage::pixel && layout_param >= 5u && layout_param <= 7u) {
+            named_by = ConstantVariableSource{.register_set = static_cast<ConstantVariable::RegisterSet>(layout_param - 4u)};
+          }
+          break;
+        case reshade::api::device_api::vulkan:
+          named_by = ConstantVariableSource{.register_set = ConstantVariable::RegisterSet::PUSH_CONSTANT};
+          break;
+        case reshade::api::device_api::opengl:
+          named_by = ConstantVariableSource{.register_set = ConstantVariable::RegisterSet::UNIFORM_LOCATION};
+          break;
+        case reshade::api::device_api::d3d12:
+          renodx::utils::pipeline_layout::GetPipelineLayoutData({layout_handle}, [&](const auto* layout_data) {
+            if (layout_param >= layout_data->params.size()) return;
+            const auto& param = layout_data->params[layout_param];
+            if (param.type != reshade::api::pipeline_layout_param_type::push_constants) return;
+            named_by = ConstantVariableSource{
+                .register_set = ConstantVariable::RegisterSet::CONSTANT_BUFFER,
+                .slot = param.push_constants.dx_register_index,
+                .space = param.push_constants.dx_register_space,
+            };
+          });
+          break;
+        default:
+          break;
+      }
+      // emplace: a D3D9 float entry read from the device for this key stays.
+      draw_details.push_constants.emplace(
+          push_constant_key,
+          PushConstantValues{
+              .first_written = pushed.first_written,
+              .values = {pushed.values.begin() + pushed.first_written, pushed.values.begin() + captured_end},
+              .written = {pushed.written.begin() + pushed.first_written, pushed.written.begin() + captured_end},
+              .values_truncated = pushed.values.size() > captured_end,
+              .named_by = named_by,
+          });
+    }
+
     draw_details.render_targets.clear();
 
     if (draw_method != DrawDetails::DrawMethods::DISPATCH) {
@@ -5288,7 +10283,7 @@ bool OnDraw(reshade::api::command_list* cmd_list, DrawDetails::DrawMethods draw_
     // command_list_data->draw_details.clear();
   } else if (snapshot_device != nullptr) {
     reshade::log::message(reshade::log::level::debug, "Foreign Draw.");
-  } else if (skip_draw_count != 0) {
+  } else if (skip_draw_count.load(std::memory_order_relaxed) != 0u) {
     std::shared_lock lock(device_data->mutex);
     for (const auto& shader : get_bound_shaders().shaders) {
       const auto shader_hash = shader.shader_hash;
@@ -5374,14 +10369,6 @@ bool OnDrawOrDispatchIndirect(
                                       : DrawDetails::DrawMethods::DRAW_INDEXED);
 }
 
-void DeactivateShader(reshade::api::device* device, uint32_t shader_hash) {
-  renodx::utils::shader::RemoveRuntimeReplacements(device, {shader_hash});
-}
-
-void ActivateShader(reshade::api::device* device, uint32_t shader_hash, std::span<const uint8_t> shader_data) {
-  renodx::utils::shader::AddRuntimeReplacement(device, shader_hash, shader_data);
-}
-
 std::vector<LoadedDiskShaderResult> LoadDiskShaders(reshade::api::device* device, DeviceData* data, bool activate) {
   std::vector<LoadedDiskShaderResult> results = {};
   std::unordered_map<uint32_t, renodx::utils::shader::compiler::watcher::CustomShader> custom_shaders;
@@ -5407,6 +10394,9 @@ std::vector<LoadedDiskShaderResult> LoadDiskShaders(reshade::api::device* device
         .compilation_ok = custom_shader.IsCompilationOK(),
         .activated = false,
     };
+    if (!custom_shader.removed && !custom_shader.IsCompilationOK()) {
+      result.compilation_error = custom_shader.GetCompilationException().what();
+    }
 
     if (activate) {
       details->shader_source = ShaderDetails::ShaderSource::DISK_SHADER;
@@ -5445,6 +10435,32 @@ bool RenderFileAlias(std::optional<renodx::utils::shader::compiler::watcher::Cus
   return true;
 }
 
+void RenderSplitScreenControls(DeviceData* data) {
+  if (data == nullptr) return;
+  std::unique_lock split_lock(data->split_screen.mutex);
+  ImGui::Checkbox("Enable", &data->split_screen.enabled);
+  ImGui::SliderFloat("Position", &data->split_screen.position, 0.0f, 1.0f, "%.2f");
+  if (ImGui::Button("Capture Baseline")) {
+    data->split_screen.capture_requested = true;
+    data->split_screen.clear_requested = false;
+  }
+  ImGui::SameLine();
+  if (ImGui::Button("Clear")) {
+    data->split_screen.clear_requested = true;
+    data->split_screen.capture_requested = false;
+    data->split_screen.enabled = false;
+  }
+  if (data->split_screen.baseline_texture.handle != 0u) {
+    ImGui::Text(
+        "Baseline: %ux%u (%s)",
+        data->split_screen.baseline_width,
+        data->split_screen.baseline_height,
+        StreamToString(data->split_screen.baseline_format).c_str());
+  } else {
+    ImGui::TextUnformatted("Baseline: none captured");
+  }
+}
+
 void RenderMenuBar(reshade::api::device* device, DeviceData* data) {
   if (ImGui::BeginMenuBar()) {
     ImGui::PushID("##SnapshotButton");
@@ -5456,12 +10472,16 @@ void RenderMenuBar(reshade::api::device* device, DeviceData* data) {
     ImGui::PopID();
 
     ImGui::PushID("##menu_shaders_auto_dump");
-    ImGui::MenuItem("Auto Dump", "", &setting_auto_dump);
+    bool auto_dump = setting_auto_dump.load();
+    if (ImGui::MenuItem("Auto Dump", "", &auto_dump)) {
+      setting_auto_dump.store(auto_dump);
+      reshade::set_config_value(nullptr, "renodx-dev", "AutoDump", auto_dump);
+    }
     ImGui::PopID();
 
     ImGui::PushID("##menu_shaders_dump");
-    if (ImGui::MenuItem(std::format("Dump Shaders ({})", renodx::utils::shader::dump::GetPendingDumpCount()).c_str(), "", false, !setting_auto_dump)) {
-      renodx::utils::shader::dump::DumpAllPending();
+    if (ImGui::MenuItem(std::format("Dump Shaders ({})", renodx::utils::shader::dump::GetPendingDumpCount()).c_str(), "", false, !auto_dump)) {
+      dump_shaders_requested.store(true);
     }
     ImGui::PopID();
 
@@ -5489,6 +10509,11 @@ void RenderMenuBar(reshade::api::device* device, DeviceData* data) {
       renodx::utils::trace::trace_scheduled_device = device;
     }
     ImGui::PopID();
+
+    if (ImGui::BeginMenu("Split-Screen")) {
+      RenderSplitScreenControls(data);
+      ImGui::EndMenu();
+    }
 
     ImGui::EndMenuBar();
   }
@@ -7228,16 +12253,10 @@ void RenderShadersPane(reshade::api::device* device, DeviceData* data) {
 
               ImGui::BeginDisabled(
                   (i == 1 && shader_details->addon_shader.empty())
-                  || (i == 2 && (!shader_details->disk_shader.has_value() || !shader_details->disk_shader->IsCompilationOK())));
+                  || (i == 2 && !shader_details->HasCompiledDiskShader()));
               if (ImGui::Selectable(ShaderDetails::SHADER_SOURCE_NAMES[i], is_selected)) {
-                shader_details->shader_source = static_cast<ShaderDetails::ShaderSource>(i);
-                DeactivateShader(device, shader_details->shader_hash);
-                if (i == 1) {
-                  ActivateShader(device, shader_details->shader_hash, shader_details->addon_shader);
-                } else if (i == 2) {
-                  const auto& shader_data = shader_details->disk_shader->GetCompilationData();
-                  ActivateShader(device, shader_details->shader_hash, shader_data);
-                }
+                // The disabled entries are the sources SetShaderSource refuses; the overlay holds the device data's lock.
+                (void)SetShaderSource(device, shader_details, static_cast<ShaderDetails::ShaderSource>(i));
               }
               if (is_selected) {
                 ImGui::SetItemDefaultFocus();
@@ -7275,7 +12294,11 @@ void RenderShadersPane(reshade::api::device* device, DeviceData* data) {
                           + (ImGui::GetStyle().FramePadding.x * 2);
         if (ImGui::Button("Draw", {text_size, 0})) {
           shader_details->bypass_draw = !shader_details->bypass_draw;
-          skip_draw_count += shader_details->bypass_draw ? +1 : -1;
+          if (shader_details->bypass_draw) {
+            skip_draw_count.fetch_add(1u, std::memory_order_relaxed);
+          } else {
+            skip_draw_count.fetch_sub(1u, std::memory_order_relaxed);
+          }
         }
         ImGui::PopStyleColor();
 
@@ -7892,7 +12915,16 @@ struct SettingsDeviceOption {
 
   if (BeginSettingsSection("Other")) {
     DrawSettingDecimalTextbox("FPS Limit", "FPSLimit", &renodx::utils::swapchain::fps_limit);
+    DrawSettingBoolCheckbox("Watch Region: Copyable Vulkan Images (restart)", "WatchRegionCopySourceUsage", &watch_region_copy_source_usage);
+    ImGui::SetItemTooltip("Adds copy-source usage to the game's Vulkan images so devkit_watch_region can measure them. Only images created after it is enabled: restart the game.");
+    DrawSettingBoolCheckbox("Snapshot: Copyable Vulkan Uniform Buffers (restart)", "ConstantBufferCopySourceUsage", &constant_buffer_copy_source_usage);
+    ImGui::SetItemTooltip("Adds copy-source usage to the game's Vulkan uniform buffers so snapshots can copy their values for devkit_get_draw. Only buffers created after it is enabled: restart the game.");
 
+    EndSettingsSection();
+  }
+
+  if (BeginSettingsSection("Split-Screen Wipe")) {
+    RenderSplitScreenControls(data);
     EndSettingsSection();
   }
 
@@ -8829,6 +13861,44 @@ void InitializeUserSettings() {
     }
   }
   {
+    bool auto_dump = false;
+    reshade::get_config_value(nullptr, "renodx-dev", "AutoDump", auto_dump);
+    setting_auto_dump.store(auto_dump);
+  }
+  {
+    bool enabled = false;
+    reshade::get_config_value(nullptr, "renodx-dev", "UpgradeRulesEnabled", enabled);
+    std::vector<std::string> rules;
+    for (std::size_t slot = 0u; slot < MAX_UPGRADE_RULES; ++slot) {
+      char temp[512] = "";
+      size_t size = sizeof(temp);
+      if (!reshade::get_config_value(nullptr, "renodx-dev", std::format("UpgradeRule{}", slot).c_str(), temp, &size)) continue;
+      auto rule_text = devkit_tools_path::TrimTrailingWhitespace(std::string(temp));
+      if (rule_text.empty()) continue;
+      rules.push_back(std::move(rule_text));
+    }
+    if (enabled) {
+      for (const auto& rule_text : rules) {
+        std::string error;
+        auto rule = ParseUpgradeRule(rule_text, launch_upgrade_rules.size(), &error);
+        if (!rule.has_value()) {
+          // One unreadable rule disables all: a partial set is not the experiment that was asked for.
+          reshade::log::message(
+              reshade::log::level::error,
+              std::format("devkit: upgrade rules not applied: rule '{}': {}", rule_text, error).c_str());
+          launch_upgrade_rules.clear();
+          launch_upgrade_rule_texts.clear();
+          break;
+        }
+        launch_upgrade_rules.push_back(std::move(rule.value()));
+        launch_upgrade_rule_texts.push_back(rule_text);
+      }
+    }
+    const std::unique_lock lock(upgrade_rules_ini.mutex);
+    upgrade_rules_ini.rules = std::move(rules);
+    upgrade_rules_ini.enabled = enabled;
+  }
+  {
     char temp[256] = "";
     size_t size = 256;
     if (reshade::get_config_value(nullptr, "renodx-dev", "LivePath", temp, &size)) {
@@ -8853,6 +13923,8 @@ void InitializeUserSettings() {
            {"TraceDescriptorTables", &renodx::utils::descriptor::trace_descriptor_tables},
            {"TraceConstantBuffers", &renodx::utils::constants::capture_constant_buffers},
            {"SnapshotTraceWithSnapshot", &snapshot_trace_with_snapshot},
+           {"WatchRegionCopySourceUsage", &watch_region_copy_source_usage},
+           {"ConstantBufferCopySourceUsage", &constant_buffer_copy_source_usage},
            {"SnapshotPaneShowVertexShaders", &snapshot_pane_show_vertex_shaders},
            {"SnapshotPaneShowPixelShaders", &snapshot_pane_show_pixel_shaders},
            {"SnapshotPaneShowComputeShaders", &snapshot_pane_show_compute_shaders},
@@ -8983,6 +14055,8 @@ void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
         assert(device_data->device != nullptr);
         continue;
       }
+      // The overlay's panes work on game devices; the Display Proxy's device is for the MCP measuring tools only.
+      if (device_data->is_display_proxy) continue;
       std::stringstream s;
       s << PRINT_PTR(reinterpret_cast<uint64_t>(device_data->device));
       s << " (" << device_data->device->get_api() << ")";
@@ -8994,6 +14068,11 @@ void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
       if (i == selected_device_index) {
         data = device_data;
       }
+    }
+    // A stale selection can point at the Display Proxy's device (devkit_select_device refuses it); show the first game device.
+    if (data == nullptr && !device_options.empty()) {
+      data = device_options.front().device_data;
+      selected_device_index = device_options.front().index;
     }
 
     if (data != nullptr) {
@@ -9009,6 +14088,19 @@ void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
 
   if (data->runtime == nullptr) {
     data->runtime = runtime;
+  }
+
+  {
+    std::shared_lock split_lock(data->split_screen.mutex);
+    if (data->split_screen.enabled) {
+      const float display_width = ImGui::GetIO().DisplaySize.x;
+      const float display_height = ImGui::GetIO().DisplaySize.y;
+      const float x = std::clamp(data->split_screen.position, 0.0f, 1.0f) * display_width;
+      if (auto* draw_list = ImGui::GetBackgroundDrawList();
+          draw_list != nullptr && display_width > 0.0f && display_height > 0.0f) {
+        draw_list->AddLine(ImVec2(x, 0.0f), ImVec2(x, display_height), IM_COL32(255, 255, 255, 220), 2.0f);
+      }
+    }
   }
 
   static auto setting_side_sheet_width = 96.f;
@@ -9122,6 +14214,10 @@ void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
 void OnExecuteCommandList(
     reshade::api::command_queue* queue,
     reshade::api::command_list* cmd_list) {
+  if (auto* watch_device_data = renodx::utils::data::Get<DeviceData>(cmd_list->get_device()); watch_device_data != nullptr) {
+    devkit_watch_region::OnExecuteCommandList(&watch_device_data->watch_region_watcher, queue, cmd_list);
+    devkit_gpu_timing::OnExecuteCommandList(&watch_device_data->gpu_timing_timer, queue, cmd_list);
+  }
   if (snapshot_device == nullptr) return;
 
   auto* device = cmd_list->get_device();
@@ -9148,6 +14244,561 @@ void OnExecuteCommandList(
   device_data->draw_detail_indexes_by_cmd_list.erase(index_pair);
 }
 
+// The index tools use for the device (its position in device_data_list); 0 when it is not listed.
+[[nodiscard]] uint32_t GetDeviceIndex(const DeviceData* device_data) {
+  std::shared_lock list_lock(device_data_list_mutex);
+  if (const auto iterator = std::ranges::find(device_data_list, device_data); iterator != device_data_list.end()) {
+    return static_cast<uint32_t>(std::distance(device_data_list.begin(), iterator));
+  }
+  return 0u;
+}
+
+// The watch's end-of-frame work runs here rather than in OnPresent: ReShade raises reshade_present after every add-on's
+// present handler, so writes made by other add-ons during present are included whatever the add-on load order.
+void OnReShadePresent(reshade::api::effect_runtime* runtime) {
+  // Checked before the device lookup: with a display proxy the runtime that receives input is the proxy's. The shared
+  // lock keeps the common case (no key armed) cheap on the presenting thread.
+  bool armed_key_pressed = false;
+  {
+    std::shared_lock key_lock(capture_key_state.mutex);
+    armed_key_pressed = capture_key_state.armed_key != 0u && runtime->is_key_pressed(capture_key_state.armed_key);
+  }
+  if (armed_key_pressed) {
+    std::unique_lock key_lock(capture_key_state.mutex);
+    ++capture_key_state.presses;
+  }
+
+  auto* device = runtime->get_device();
+  auto* device_data = renodx::utils::data::Get<DeviceData>(device);
+  if (device_data == nullptr) return;
+
+  const auto device_index = GetDeviceIndex(device_data);
+
+  // measurePoint 'frame_end' analyses run before the watch records its frame-end reductions, so that their flush and
+  // wait for the queue do not split the watch's work.
+  std::deque<std::shared_ptr<devkit_resource_analysis::PendingRequest>> pending_frame_end_requests;
+  {
+    std::unique_lock device_lock(device_data->mutex);
+    pending_frame_end_requests.swap(device_data->pending_frame_end_resource_analysis_requests);
+  }
+  // As for the watch, a back buffer of another swap chain is read at that swap chain's own frame end.
+  std::vector<uint64_t> own_back_buffer_handles;
+  for (uint32_t index = 0u; index < runtime->get_back_buffer_count(); ++index) {
+    own_back_buffer_handles.push_back(runtime->get_back_buffer(index).handle);
+  }
+  std::deque<std::shared_ptr<devkit_resource_analysis::PendingRequest>> other_swap_chain_requests;
+  const auto is_view_other_back_buffer = [&](reshade::api::resource_view view) {
+    if (view.handle == 0u || !renodx::utils::resource::IsKnownResourceView(view)) return false;
+    const auto resource = renodx::utils::resource::GetResourceFromView(device, view);
+    return renodx::utils::swapchain::IsBackBuffer(resource)
+           && std::ranges::find(own_back_buffer_handles, resource.handle) == own_back_buffer_handles.end();
+  };
+  std::erase_if(pending_frame_end_requests, [&](const std::shared_ptr<devkit_resource_analysis::PendingRequest>& request) {
+    // A view destroyed since the request (a Display Proxy view released by a resize) is not asked for its resource: the
+    // analysis reports it as untracked.
+    const bool is_other_back_buffer =
+        is_view_other_back_buffer(request->resource_view)
+        || (request->diff_view_b.has_value() && is_view_other_back_buffer(request->diff_view_b.value()));
+    if (is_other_back_buffer) {
+      other_swap_chain_requests.push_back(request);
+    }
+    return is_other_back_buffer;
+  });
+  if (device->get_api() == reshade::api::device_api::vulkan) {
+    // Flushing ReShade's immediate command list here would submit ReShade's effect commands without the present's wait
+    // semaphores. The back buffer is copied on that list instead, which ReShade submits with the semaphores at present,
+    // and OnFinishPresent analyzes the copies on this runtime's queue (a game can present from another queue). Other
+    // textures are read there as they are, like measurePoint 'present'.
+    auto* runtime_queue = runtime->get_command_queue();
+    auto* cmd_list = runtime_queue->get_immediate_command_list();
+    const auto prepare_back_buffer_copy = [&](reshade::api::resource_view view, reshade::api::resource* out_copy, reshade::api::resource* out_source) {
+      *out_copy = {0u};
+      *out_source = {0u};
+      if (view.handle == 0u || !renodx::utils::resource::IsKnownResourceView(view)) return true;
+      const auto resource = renodx::utils::resource::GetResourceFromView(device, view);
+      if (std::ranges::find(own_back_buffer_handles, resource.handle) == own_back_buffer_handles.end()) return true;
+      const auto back_buffer_desc = device->get_resource_desc(resource);
+      // An image without TRANSFER_SRC is left uncopied; the analysis refuses it before any copy.
+      if (!renodx::utils::bitwise::HasAnyFlag(back_buffer_desc.usage, reshade::api::resource_usage::copy_source)) return true;
+      reshade::api::resource copy_resource = {0u};
+      if (!device->create_resource(
+              reshade::api::resource_desc(
+                  back_buffer_desc.texture.width,
+                  back_buffer_desc.texture.height,
+                  1,
+                  1,
+                  back_buffer_desc.texture.format,
+                  1,
+                  reshade::api::memory_heap::gpu_only,
+                  reshade::api::resource_usage::copy_dest | reshade::api::resource_usage::copy_source),
+              nullptr,
+              // Any other initial state makes ReShade record the transition on the immediate command list and flush it
+              // at once (vulkan_impl_device.cpp create_resource), without the semaphores; the transition is recorded below.
+              reshade::api::resource_usage::undefined,
+              &copy_resource)) {
+        return false;
+      }
+      *out_copy = copy_resource;
+      *out_source = resource;
+      return true;
+    };
+    const auto record_back_buffer_copy = [&](reshade::api::resource source, reshade::api::resource copy_resource) {
+      if (copy_resource.handle == 0u || source.handle == 0u) return;
+      // At reshade_present ReShade has returned the back buffer to its present state (runtime.cpp on_present).
+      cmd_list->barrier(copy_resource, reshade::api::resource_usage::undefined, reshade::api::resource_usage::copy_dest);
+      cmd_list->barrier(source, reshade::api::resource_usage::present, reshade::api::resource_usage::copy_source);
+      cmd_list->copy_texture_region(source, 0u, nullptr, copy_resource, 0u, nullptr);
+      cmd_list->barrier(source, reshade::api::resource_usage::copy_source, reshade::api::resource_usage::present);
+      cmd_list->barrier(copy_resource, reshade::api::resource_usage::copy_dest, reshade::api::resource_usage::copy_source);
+    };
+    for (const auto& request : pending_frame_end_requests) {
+      request->frame_end_queue = runtime_queue;
+      request->frame_end_copy = {0u};
+      request->diff_frame_end_copy_b = {0u};
+      if (request->raw_float4_mode && (request->presents_seen + 1u) < request->settle_frames) {
+        continue;
+      }
+      reshade::api::resource copy_a = {0u};
+      reshade::api::resource source_a = {0u};
+      reshade::api::resource copy_b = {0u};
+      reshade::api::resource source_b = {0u};
+      const bool ok_a = prepare_back_buffer_copy(request->resource_view, &copy_a, &source_a);
+      const bool ok_b = ok_a && (!request->diff_view_b.has_value() || prepare_back_buffer_copy(request->diff_view_b.value(), &copy_b, &source_b));
+      if (!ok_a || !ok_b) {
+        if (copy_a.handle != 0u) device->destroy_resource(copy_a);
+        if (copy_b.handle != 0u) device->destroy_resource(copy_b);
+        const std::string error = "Failed to create the texture to copy the back buffer into at the frame end.";
+        {
+          std::scoped_lock request_lock(request->mutex);
+          request->result = devkit_resource_analysis::ToolResult{
+              .text = error,
+              .structured_content = devkit_resource_analysis::json{{"error", error}},
+              .is_error = true,
+          };
+          request->completed = true;
+        }
+        request->cv.notify_all();
+        continue;
+      }
+      record_back_buffer_copy(source_a, copy_a);
+      record_back_buffer_copy(source_b, copy_b);
+      request->frame_end_copy = copy_a;
+      request->diff_frame_end_copy_b = copy_b;
+    }
+    std::erase_if(pending_frame_end_requests, [](const std::shared_ptr<devkit_resource_analysis::PendingRequest>& request) {
+      std::scoped_lock request_lock(request->mutex);
+      return request->completed;
+    });
+    std::unique_lock device_lock(device_data->mutex);
+    device_data->pending_vulkan_frame_end_analyses.insert(
+        device_data->pending_vulkan_frame_end_analyses.end(),
+        pending_frame_end_requests.begin(),
+        pending_frame_end_requests.end());
+  } else {
+    auto unfinished_requests = devkit_resource_analysis::ProcessPendingRequests(
+        pending_frame_end_requests,
+        device_index,
+        device,
+        runtime->get_command_queue(),
+        BuildResourceAnalysisProcessingContext());
+    if (!unfinished_requests.empty()) {
+      std::unique_lock device_lock(device_data->mutex);
+      device_data->pending_frame_end_resource_analysis_requests.insert(
+          device_data->pending_frame_end_resource_analysis_requests.begin(),
+          unfinished_requests.begin(),
+          unfinished_requests.end());
+    }
+  }
+  if (!other_swap_chain_requests.empty()) {
+    std::unique_lock device_lock(device_data->mutex);
+    device_data->pending_frame_end_resource_analysis_requests.insert(
+        device_data->pending_frame_end_resource_analysis_requests.begin(),
+        other_swap_chain_requests.begin(),
+        other_swap_chain_requests.end());
+  }
+
+  std::span<const uint8_t> reduce_shader = __watch_region_reduce_dx11;
+  switch (device->get_api()) {
+    case reshade::api::device_api::d3d9:
+      reduce_shader = __watch_region_reduce_dx9;
+      break;
+    case reshade::api::device_api::d3d12:
+      reduce_shader = __watch_region_reduce_dx12;
+      break;
+    case reshade::api::device_api::vulkan:
+      reduce_shader = __watch_region_reduce;
+      break;
+    case reshade::api::device_api::opengl:
+      reduce_shader = __watch_region_reduce_gl;
+      break;
+    default:
+      break;
+  }
+  devkit_watch_region::ProcessAtFrameEnd(&device_data->watch_region_watcher, device_index, runtime, reduce_shader, __watch_region_quad_dx9);
+
+  if (!device_data->is_display_proxy) {
+    bool split_enabled = false;
+    float split_position = 0.5f;
+    bool capture_requested = false;
+    bool clear_requested = false;
+    reshade::api::resource baseline_texture = {0u};
+    uint32_t baseline_width = 0u;
+    uint32_t baseline_height = 0u;
+    reshade::api::format baseline_format = reshade::api::format::unknown;
+    {
+      std::unique_lock split_lock(device_data->split_screen.mutex);
+      split_enabled = device_data->split_screen.enabled;
+      split_position = device_data->split_screen.position;
+      capture_requested = std::exchange(device_data->split_screen.capture_requested, false);
+      clear_requested = std::exchange(device_data->split_screen.clear_requested, false);
+      baseline_texture = device_data->split_screen.baseline_texture;
+      baseline_width = device_data->split_screen.baseline_width;
+      baseline_height = device_data->split_screen.baseline_height;
+      baseline_format = device_data->split_screen.baseline_format;
+      if (clear_requested) {
+        device_data->split_screen.baseline_texture = {0u};
+        device_data->split_screen.baseline_width = 0u;
+        device_data->split_screen.baseline_height = 0u;
+        device_data->split_screen.baseline_format = reshade::api::format::unknown;
+      }
+    }
+
+    if (clear_requested || capture_requested || (split_enabled && baseline_texture.handle != 0u)) {
+      const auto api = device->get_api();
+      const bool is_explicit_api = (api == reshade::api::device_api::d3d12 || api == reshade::api::device_api::vulkan);
+      auto* runtime_queue = runtime->get_command_queue();
+      auto* cmd_list = (runtime_queue != nullptr ? runtime_queue->get_immediate_command_list() : nullptr);
+
+      if (clear_requested) {
+        if (baseline_texture.handle != 0u) {
+          if (is_explicit_api && runtime_queue != nullptr) {
+            runtime_queue->wait_idle();
+          }
+          device->destroy_resource(baseline_texture);
+          baseline_texture = {0u};
+        }
+        baseline_width = 0u;
+        baseline_height = 0u;
+        baseline_format = reshade::api::format::unknown;
+      }
+
+      if (capture_requested && cmd_list != nullptr) {
+        const auto back_buffer = runtime->get_current_back_buffer();
+        if (back_buffer.handle != 0u) {
+          const auto back_buffer_desc = device->get_resource_desc(back_buffer);
+          const bool can_copy_source =
+              api != reshade::api::device_api::vulkan
+              || renodx::utils::bitwise::HasAnyFlag(back_buffer_desc.usage, reshade::api::resource_usage::copy_source);
+          if (can_copy_source
+              && back_buffer_desc.texture.samples == 1u
+              && back_buffer_desc.texture.width > 0u
+              && back_buffer_desc.texture.height > 0u) {
+            const bool dimensions_match =
+                baseline_texture.handle != 0u
+                && baseline_width == back_buffer_desc.texture.width
+                && baseline_height == back_buffer_desc.texture.height
+                && baseline_format == back_buffer_desc.texture.format;
+            bool newly_created = false;
+            if (!dimensions_match) {
+              if (baseline_texture.handle != 0u) {
+                if (is_explicit_api && runtime_queue != nullptr) {
+                  runtime_queue->wait_idle();
+                }
+                device->destroy_resource(baseline_texture);
+                baseline_texture = {0u};
+              }
+              const auto initial_state = (api == reshade::api::device_api::vulkan)
+                                             ? reshade::api::resource_usage::undefined
+                                             : reshade::api::resource_usage::copy_dest;
+              if (device->create_resource(
+                      reshade::api::resource_desc(
+                          back_buffer_desc.texture.width,
+                          back_buffer_desc.texture.height,
+                          back_buffer_desc.texture.depth_or_layers,
+                          back_buffer_desc.texture.levels,
+                          back_buffer_desc.texture.format,
+                          back_buffer_desc.texture.samples,
+                          reshade::api::memory_heap::gpu_only,
+                          reshade::api::resource_usage::copy_dest | reshade::api::resource_usage::copy_source),
+                      nullptr,
+                      initial_state,
+                      &baseline_texture)) {
+                baseline_width = back_buffer_desc.texture.width;
+                baseline_height = back_buffer_desc.texture.height;
+                baseline_format = back_buffer_desc.texture.format;
+                newly_created = true;
+              } else {
+                baseline_texture = {0u};
+                baseline_width = 0u;
+                baseline_height = 0u;
+                baseline_format = reshade::api::format::unknown;
+              }
+            }
+
+            if (baseline_texture.handle != 0u) {
+              if (is_explicit_api) {
+                if (newly_created) {
+                  if (api == reshade::api::device_api::vulkan) {
+                    cmd_list->barrier(
+                        baseline_texture,
+                        reshade::api::resource_usage::undefined,
+                        reshade::api::resource_usage::copy_dest);
+                  }
+                } else {
+                  cmd_list->barrier(
+                      baseline_texture,
+                      reshade::api::resource_usage::copy_source,
+                      reshade::api::resource_usage::copy_dest);
+                }
+                cmd_list->barrier(
+                    back_buffer,
+                    reshade::api::resource_usage::present,
+                    reshade::api::resource_usage::copy_source);
+              }
+              cmd_list->copy_resource(back_buffer, baseline_texture);
+              if (is_explicit_api) {
+                cmd_list->barrier(
+                    back_buffer,
+                    reshade::api::resource_usage::copy_source,
+                    reshade::api::resource_usage::present);
+                cmd_list->barrier(
+                    baseline_texture,
+                    reshade::api::resource_usage::copy_dest,
+                    reshade::api::resource_usage::copy_source);
+              }
+            }
+            std::unique_lock split_lock(device_data->split_screen.mutex);
+            device_data->split_screen.baseline_texture = baseline_texture;
+            device_data->split_screen.baseline_width = baseline_width;
+            device_data->split_screen.baseline_height = baseline_height;
+            device_data->split_screen.baseline_format = baseline_format;
+          }
+        }
+      }
+
+      if (split_enabled && baseline_texture.handle != 0u && cmd_list != nullptr) {
+        const auto back_buffer = runtime->get_current_back_buffer();
+        if (back_buffer.handle != 0u) {
+          const auto back_buffer_desc = device->get_resource_desc(back_buffer);
+          const bool can_copy_dest =
+              api != reshade::api::device_api::vulkan
+              || renodx::utils::bitwise::HasAnyFlag(back_buffer_desc.usage, reshade::api::resource_usage::copy_dest);
+          if (can_copy_dest
+              && back_buffer_desc.texture.samples == 1u
+              && back_buffer_desc.texture.width == baseline_width
+              && back_buffer_desc.texture.height == baseline_height
+              && back_buffer_desc.texture.format == baseline_format) {
+            const auto clamped_pos = std::clamp(split_position, 0.0f, 1.0f);
+            const auto split_x = static_cast<uint32_t>(std::clamp(
+                std::lround(static_cast<double>(clamped_pos) * static_cast<double>(baseline_width)),
+                0l,
+                static_cast<long>(baseline_width)));
+            if (split_x > 0u) {
+              const reshade::api::subresource_box region = {
+                  .left = 0u,
+                  .top = 0u,
+                  .front = 0u,
+                  .right = split_x,
+                  .bottom = baseline_height,
+                  .back = 1u,
+              };
+              if (is_explicit_api) {
+                cmd_list->barrier(
+                    back_buffer,
+                    reshade::api::resource_usage::present,
+                    reshade::api::resource_usage::copy_dest);
+              }
+              cmd_list->copy_texture_region(baseline_texture, 0u, &region, back_buffer, 0u, &region);
+              if (is_explicit_api) {
+                cmd_list->barrier(
+                    back_buffer,
+                    reshade::api::resource_usage::copy_dest,
+                    reshade::api::resource_usage::present);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// Reads back the Vulkan uniform buffer copies OnPresent recorded at the end of a snapshot frame (ReShade submitted them
+// with the immediate command list at that present), fills in the draws' constant values and completes the snapshot.
+// It runs inside the present call of the queue that presented the snapshot frame, like the frame_end analyses that wait
+// on the effect runtime's queue there. The wait and the driver calls run without the device lock, which the game's
+// render threads take on every pipeline bind. Draws are only filled while the readback's snapshot is still the current
+// one (a new snapshot clears them).
+void FinishConstantBufferReadback(DeviceData* device_data, reshade::api::command_queue* present_queue) {
+  // Called on every present: the shared lock keeps the common case from blocking the game's pipeline binds.
+  {
+    std::shared_lock shared_lock(device_data->mutex);
+    if (!device_data->constant_buffer_readback.has_value()) return;
+  }
+  std::unique_lock lock(device_data->mutex);
+  if (!device_data->constant_buffer_readback.has_value()
+      || device_data->constant_buffer_readback->present_queue != present_queue) {
+    return;
+  }
+  auto readback = std::move(device_data->constant_buffer_readback.value());
+  device_data->constant_buffer_readback.reset();
+  lock.unlock();
+  auto* device = device_data->device;
+  readback.copy_queue->wait_idle();
+  void* mapped_data = nullptr;
+  const bool mapped = device->map_buffer_region(
+      readback.readback_buffer, 0u, UINT64_MAX, reshade::api::map_access::read_only, &mapped_data);
+  lock.lock();
+  if (mapped && device_data->snapshot_id == readback.snapshot_id) {
+    const auto* readback_bytes = static_cast<const uint8_t*>(mapped_data);
+    for (auto& draw_details : device_data->draw_details_list) {
+      if (draw_details.constant_buffer_values_source != DrawDetails::ConstantBufferValuesSource::GPU_COPY) continue;
+      for (auto& [slot_space, captured_bytes] : draw_details.constant_buffer_bytes) {
+        const auto bound_range = draw_details.constants.find(slot_space);
+        if (bound_range == draw_details.constants.end()) continue;
+        const auto& buffer_range = bound_range->second;
+        const auto copied_range = readback.copied_ranges.find({buffer_range.buffer.handle, buffer_range.offset, buffer_range.size});
+        if (copied_range == readback.copied_ranges.end()) continue;
+        const auto& [readback_offset, byte_count] = copied_range->second;
+        const auto* first_byte = readback_bytes + readback_offset;
+        captured_bytes = std::vector<uint8_t>(first_byte, first_byte + byte_count);
+      }
+    }
+  }
+  device_data->completed_snapshot_id = std::max(device_data->completed_snapshot_id, readback.snapshot_id);
+  lock.unlock();
+  if (mapped) {
+    device->unmap_buffer_region(readback.readback_buffer);
+  }
+  device->destroy_resource(readback.readback_buffer);
+}
+
+void OnFinishPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) {
+  auto* device_data = renodx::utils::data::Get<DeviceData>(swapchain->get_device());
+  if (device_data == nullptr) return;
+  devkit_watch_region::OnFinishPresent(&device_data->watch_region_watcher, queue);
+  FinishConstantBufferReadback(device_data, queue);
+
+  // Vulkan measurePoint 'frame_end': ReShade submitted the immediate command lists with the back-buffer copies at
+  // present, so the analysis can flush and wait now. Each request is analyzed on the effect runtime's queue its copy
+  // was recorded on, where the analysis's own copy follows it in queue order; the presenting queue can be another one.
+  std::deque<std::shared_ptr<devkit_resource_analysis::PendingRequest>> frame_end_analyses;
+  {
+    std::unique_lock device_lock(device_data->mutex);
+    frame_end_analyses.swap(device_data->pending_vulkan_frame_end_analyses);
+  }
+  const auto device_index = GetDeviceIndex(device_data);
+  while (!frame_end_analyses.empty()) {
+    auto* analysis_queue = frame_end_analyses.front()->frame_end_queue;
+    std::deque<std::shared_ptr<devkit_resource_analysis::PendingRequest>> queue_analyses;
+    std::erase_if(frame_end_analyses, [&](const std::shared_ptr<devkit_resource_analysis::PendingRequest>& request) {
+      if (request->frame_end_queue != analysis_queue) return false;
+      queue_analyses.push_back(request);
+      return true;
+    });
+    auto unfinished_requests = devkit_resource_analysis::ProcessPendingRequests(
+        queue_analyses,
+        device_index,
+        device_data->device,
+        analysis_queue,
+        BuildResourceAnalysisProcessingContext());
+    if (!unfinished_requests.empty()) {
+      std::unique_lock device_lock(device_data->mutex);
+      device_data->pending_frame_end_resource_analysis_requests.insert(
+          device_data->pending_frame_end_resource_analysis_requests.begin(),
+          unfinished_requests.begin(),
+          unfinished_requests.end());
+    }
+    // An analysis that failed before its own wait (a region that does not fit, a canceled request) leaves the copy
+    // possibly still in flight: wait once before the copies are destroyed.
+    analysis_queue->wait_idle();
+    for (const auto& request : queue_analyses) {
+      if (request->frame_end_copy.handle != 0u) {
+        device_data->device->destroy_resource(request->frame_end_copy);
+      }
+      if (request->diff_frame_end_copy_b.handle != 0u) {
+        device_data->device->destroy_resource(request->diff_frame_end_copy_b);
+      }
+    }
+  }
+}
+
+void OnDestroyCommandQueue(reshade::api::command_queue* queue) {
+  auto* device_data = renodx::utils::data::Get<DeviceData>(queue->get_device());
+  if (device_data == nullptr) return;
+  devkit_watch_region::OnCommandQueueDestroyed(&device_data->watch_region_watcher, queue);
+  // The constant buffer copies were never read back: the snapshot completes without their values.
+  std::unique_lock lock(device_data->mutex);
+  if (!device_data->constant_buffer_readback.has_value()
+      || (device_data->constant_buffer_readback->copy_queue != queue
+          && device_data->constant_buffer_readback->present_queue != queue)) {
+    return;
+  }
+  const auto readback = std::exchange(device_data->constant_buffer_readback, std::nullopt).value();
+  device_data->completed_snapshot_id = std::max(device_data->completed_snapshot_id, readback.snapshot_id);
+  lock.unlock();
+  device_data->device->destroy_resource(readback.readback_buffer);
+}
+
+void OnDestroyEffectRuntime(reshade::api::effect_runtime* runtime) {
+  {
+    // The overlay stores its runtime on the device it shows, which need not be the runtime's own device.
+    std::shared_lock list_lock(device_data_list_mutex);
+    for (auto* listed_device_data : device_data_list) {
+      std::unique_lock lock(listed_device_data->mutex);
+      if (listed_device_data->runtime == runtime) {
+        listed_device_data->runtime = nullptr;
+      }
+    }
+  }
+  auto* device_data = renodx::utils::data::Get<DeviceData>(runtime->get_device());
+  if (device_data == nullptr) return;
+  devkit_watch_region::OnEffectRuntimeDestroyed(&device_data->watch_region_watcher, runtime);
+}
+
+// Vulkan images and buffers can only be copied with the TRANSFER_SRC usage bit. devkit_watch_region measures images by
+// copying them, and snapshots copy uniform buffers for devkit_get_draw's constant values. With each setting (both on by
+// default) the flag is added to every image, or every buffer with uniform usage, the game creates from then on. Same rules
+// as the Vulkan clone targets in utils/resource_upgrade.hpp OnCreateResource: shared and sparse resources, and image
+// formats without copy support, are left alone. ReShade hands the same desc to every add-on's handler and RenoDX resource
+// upgrades only add usage bits, so the flag survives whatever the handler order. It must run before the upgrade handler
+// for devkit_upgrade_rules, whose rules carry the tracked usage with this flag (DllMain registers it first).
+bool OnCreateResource(
+    reshade::api::device* device,
+    reshade::api::resource_desc& desc,
+    reshade::api::subresource_data* /*initial_data*/,
+    reshade::api::resource_usage /*initial_state*/) {
+  if (device->get_api() != reshade::api::device_api::vulkan) return false;
+  if (desc.type == reshade::api::resource_type::unknown) return false;
+  constexpr auto SPECIAL_FLAGS = reshade::api::resource_flags::shared
+                                 | reshade::api::resource_flags::shared_nt_handle
+                                 | reshade::api::resource_flags::sparse_binding;
+  if (renodx::utils::bitwise::HasAnyFlag(desc.flags, SPECIAL_FLAGS)
+      || renodx::utils::bitwise::HasAnyFlag(desc.usage, reshade::api::resource_usage::copy_source)) {
+    return false;
+  }
+  if (desc.type == reshade::api::resource_type::buffer) {
+    // ReShade rebuilds the VkBufferCreateInfo usage from the changed desc: storage, stream-output and acceleration
+    // structure usage would come back with bits the game never asked for (SHADER_DEVICE_ADDRESS needs memory allocated
+    // for it), so only buffers whose usage survives that round trip unchanged get the flag.
+    // A shader binding table arrives as shader_resource_non_pixel alone and comes back the same way.
+    constexpr auto INEXACT_ROUND_TRIP_USAGE = reshade::api::resource_usage::unordered_access
+                                              | reshade::api::resource_usage::stream_output
+                                              | reshade::api::resource_usage::acceleration_structure;
+    if (!constant_buffer_copy_source_usage.load(std::memory_order_relaxed)
+        || !renodx::utils::bitwise::HasAnyFlag(desc.usage, reshade::api::resource_usage::constant_buffer)
+        || renodx::utils::bitwise::HasAnyFlag(desc.usage, INEXACT_ROUND_TRIP_USAGE)
+        || (desc.usage & reshade::api::resource_usage::shader_resource) == reshade::api::resource_usage::shader_resource_non_pixel) {
+      return false;
+    }
+  } else if (!watch_region_copy_source_usage.load(std::memory_order_relaxed)
+             || !device->check_format_support(desc.texture.format, reshade::api::resource_usage::copy_source)) {
+    return false;
+  }
+  desc.usage = renodx::utils::bitwise::SetFlag(desc.usage, reshade::api::resource_usage::copy_source);
+  return true;
+}
+
 void OnPresent(
     reshade::api::command_queue* queue,
     reshade::api::swapchain* swapchain,
@@ -9156,41 +14807,72 @@ void OnPresent(
     uint32_t dirty_rect_count,
     const reshade::api::rect* dirty_rects) {
   auto* device = swapchain->get_device();
-  if (renodx::utils::device_proxy::IsProxyDevice(device)) return;
-
   DeviceData* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return;
+  renodx::utils::shader::DrainDeferredReplacementPipelines(device, false);
+  {
+    const auto current_color_space = swapchain->get_color_space();
+    bool needs_refresh = false;
+    bool needs_output_refresh = false;
+    {
+      std::unique_lock device_lock(data->mutex);
+      ++data->present_count;
+      if (const auto state_it = data->swapchain_native_states.find(swapchain);
+          state_it == data->swapchain_native_states.end()) {
+        needs_refresh = true;
+        needs_output_refresh = true;
+      } else {
+        if (state_it->second.reshade_color_space != current_color_space) {
+          needs_refresh = true;
+        }
+        if (data->present_count - state_it->second.last_output_refresh_present >= 30u) {
+          needs_refresh = true;
+          needs_output_refresh = true;
+        }
+      }
+    }
+    if (needs_refresh) {
+      CaptureSwapchainNativeState(swapchain, data, needs_output_refresh);
+    }
+  }
   const auto get_data = [&]() -> DeviceData* {
     return data;
   };
 
-  EnsureDevkitMcpServerStarted();
-  PumpDeviceProxyOutputWindowMessages();
+  // First, before any Devkit work of this present is recorded; a mod's present-time work (it loads before the Devkit) is
+  // already in the queue and falls in the frame's last interval.
+  devkit_gpu_timing::OnPresent(&data->gpu_timing_timer, queue, swapchain);
+  if (!data->is_display_proxy) {
+    EnsureDevkitMcpServerStarted();
+    PumpDeviceProxyOutputWindowMessages();
+  }
+  if (data->shader_coverage_active.load(std::memory_order_relaxed)) {
+    std::unique_lock coverage_lock(data->shader_coverage.mutex);
+    ++data->shader_coverage.frame;
+  }
 
   if (auto* device_data = get_data(); device_data != nullptr) {
-    uint32_t device_index = 0u;
-    {
-      std::shared_lock list_lock(device_data_list_mutex);
-      if (auto iterator = std::find(device_data_list.begin(), device_data_list.end(), device_data);
-          iterator != device_data_list.end()) {
-        device_index = static_cast<uint32_t>(std::distance(device_data_list.begin(), iterator));
-      }
-    }
+    const auto device_index = GetDeviceIndex(device_data);
     std::deque<std::shared_ptr<devkit_resource_analysis::PendingRequest>> pending_requests;
     {
       std::unique_lock device_lock(device_data->mutex);
       pending_requests.swap(device_data->pending_resource_analysis_requests);
     }
-    devkit_resource_analysis::ProcessPendingRequests(
+    auto unfinished_requests = devkit_resource_analysis::ProcessPendingRequests(
         pending_requests,
         device_index,
         device_data->device,
         queue,
-        devkit_resource_analysis::ProcessingContext{
-            .format_handle = [](uint64_t value) { return FormatHandle(value); },
-            .format_format = [](reshade::api::format format) { return StreamToString(format); },
-            .build_resource_view_summary = [](reshade::api::resource_view resource_view, reshade::api::device* device) { return BuildResourceViewSummary(GetResourceViewDetails(resource_view, device)); },
-        });
+        BuildResourceAnalysisProcessingContext());
+    if (!unfinished_requests.empty()) {
+      std::unique_lock device_lock(device_data->mutex);
+      device_data->pending_resource_analysis_requests.insert(
+          device_data->pending_resource_analysis_requests.begin(),
+          unfinished_requests.begin(),
+          unfinished_requests.end());
+    }
+    // The Display Proxy's device serves only the measuring tools.
+    if (device_data->is_display_proxy) return;
 
     std::deque<std::shared_ptr<PendingLiveShaderRequest>> pending_live_shader_requests;
     {
@@ -9200,7 +14882,50 @@ void OnPresent(
     ProcessPendingLiveShaderRequests(
         pending_live_shader_requests,
         device_index,
-        device_data);
+        device_data,
+        queue);
+
+    if (device_data->anomaly_monitor_active.load(std::memory_order_relaxed)) {
+      std::optional<std::unordered_set<uint32_t>> cached_replaced_hashes;
+      const auto is_shader_replaced = [&](uint32_t shader_hash) {
+        {
+          std::shared_lock device_lock(device_data->mutex);
+          if (const auto it = device_data->shader_details.find(shader_hash);
+              it != device_data->shader_details.end()) {
+            if (!it->second.addon_shader.empty() || it->second.HasCompiledDiskShader()) {
+              return true;
+            }
+          }
+        }
+        if (!cached_replaced_hashes.has_value()) {
+          cached_replaced_hashes.emplace();
+          renodx::utils::shader::ForEachCompileTimeReplacement(device_data->device, [&](uint32_t replaced_hash, std::span<const uint8_t> /*bytecode*/) {
+            cached_replaced_hashes->insert(replaced_hash);
+          });
+          renodx::utils::shader::ForEachRuntimeReplacement(device_data->device, [&](uint32_t replaced_hash, std::span<const uint8_t> /*bytecode*/) {
+            cached_replaced_hashes->insert(replaced_hash);
+          });
+        }
+        return cached_replaced_hashes->contains(shader_hash);
+      };
+      const auto has_active_clone = [](reshade::api::resource_view view) {
+        const auto view_info = devkit_resource_analysis::internal::FindTrackedResourceViewInfo(view);
+        if (!view_info.has_value() || view_info->clone.handle == 0u) return false;
+        bool clone_active = false;
+        renodx::utils::resource::GetResourceInfo(view_info->original_resource, [&](const renodx::utils::resource::ResourceInfo& info) {
+          clone_active = info.clone_enabled && info.clone.handle != 0u;
+        });
+        return clone_active;
+      };
+      devkit_anomaly_monitor::OnPresent(
+          &device_data->anomaly_monitor,
+          device_data->device,
+          queue,
+          swapchain,
+          BuildResourceAnalysisProcessingContext(),
+          is_shader_replaced,
+          has_active_clone);
+    }
   }
 
   const bool has_stale_proxy_ui_state =
@@ -9245,24 +14970,92 @@ void OnPresent(
     }
   }
 
-  if (setting_auto_dump) {
-    renodx::utils::shader::dump::DumpAllPending();
+  if (auto_dump_save_requested.exchange(false)) {
+    reshade::set_config_value(nullptr, "renodx-dev", "AutoDump", setting_auto_dump.load());
+  }
+  if (upgrade_rules_save_requested.exchange(false)) {
+    std::vector<std::string> rules_to_save;
+    bool enabled_to_save = false;
+    {
+      const std::shared_lock lock(upgrade_rules_ini.mutex);
+      rules_to_save = upgrade_rules_ini.rules;
+      enabled_to_save = upgrade_rules_ini.enabled;
+    }
+    reshade::set_config_value(nullptr, "renodx-dev", "UpgradeRulesEnabled", enabled_to_save);
+    for (std::size_t slot = 0u; slot < MAX_UPGRADE_RULES; ++slot) {
+      // ReShade cannot delete a key; an empty value is no rule.
+      const auto* rule_text = (slot < rules_to_save.size() ? rules_to_save[slot].c_str() : "");
+      reshade::set_config_value(nullptr, "renodx-dev", std::format("UpgradeRule{}", slot).c_str(), rule_text);
+    }
+  }
+  // APPLIED: the launch ran cleanly. CRASH_GUARD: ReShade has long flushed the saved UpgradeRulesEnabled=0.
+  // Display Proxy presents returned above, so only the game's swap chain counts.
+  if (const auto launch_state = upgrade_rules_launch_state.load();
+      (launch_state == UpgradeRulesLaunchState::APPLIED || launch_state == UpgradeRulesLaunchState::CRASH_GUARD)
+      && upgrade_rules_presents.fetch_add(1u) + 1u == UPGRADE_RULES_STABLE_PRESENTS) {
+    std::error_code marker_error;
+    std::filesystem::remove(GetUpgradeRulesLaunchMarkerPath(), marker_error);
+    reshade::log::message(reshade::log::level::info, "devkit: upgrade rules crash guard cleared.");
+  }
+  // Copied here, where the device is alive, for devkit_upgrade_rules: the upgrade frees its device data on destroy_device
+  // before the Devkit's own handler runs.
+  if (upgrade_rules_launch_state == UpgradeRulesLaunchState::APPLIED
+      && renodx::utils::resource::upgrade::shared.IsEventHandler()) {
+    if (auto* upgrade_data = renodx::utils::data::Get<renodx::utils::resource::upgrade::DeviceData>(device);
+        upgrade_data != nullptr) {
+      const std::shared_lock upgrade_lock(upgrade_data->mutex);
+      // A device whose SetUpgradeInfos failed has no counts for these rules.
+      if (upgrade_data->upgrade_counts.size() == launch_upgrade_rules.size()) {
+        for (std::size_t slot = 0u; slot < launch_upgrade_rules.size(); ++slot) {
+          launch_upgrade_counts[slot].store(upgrade_data->upgrade_counts[slot].load());
+        }
+      }
+    }
+  }
+  // Nothing to walk on the frames where the game created no new shader.
+  if ((dump_shaders_requested.exchange(false) || setting_auto_dump.load())
+      && renodx::utils::shader::dump::GetPendingDumpCount() != 0u) {
+    // Each dumped shader is logged, with a warning for those nothing replaces (unported), so a long playtest leaves a
+    // list in ReShade.log. No Devkit device lock is held here.
+    if (const auto dumped = renodx::utils::shader::dump::DumpAllPending(); !dumped.empty()) {
+      std::set<uint32_t> replaced_hashes;
+      {
+        std::shared_lock list_lock(device_data_list_mutex);
+        for (auto* device_data : device_data_list) {
+          if (device_data->is_display_proxy) continue;
+          renodx::utils::shader::ForEachCompileTimeReplacement(device_data->device, [&](uint32_t shader_hash, std::span<const uint8_t> /*bytecode*/) {
+            replaced_hashes.insert(shader_hash);
+          });
+          renodx::utils::shader::ForEachRuntimeReplacement(device_data->device, [&](uint32_t shader_hash, std::span<const uint8_t> /*bytecode*/) {
+            replaced_hashes.insert(shader_hash);
+          });
+          std::shared_lock device_lock(device_data->mutex);
+          for (const auto& [shader_hash, details] : device_data->shader_details) {
+            if (details.HasCompiledDiskShader()) {
+              replaced_hashes.insert(shader_hash);
+            }
+          }
+        }
+      }
+      std::unique_lock records_lock(dumped_shader_records_mutex);
+      for (const auto& [shader_hash, path] : dumped) {
+        const bool replaced = replaced_hashes.contains(shader_hash);
+        auto file_name = renodx::utils::path::ToUtf8(path.filename());
+        reshade::log::message(
+            (replaced ? reshade::log::level::info : reshade::log::level::warning),
+            std::format("devkit: new shader {} dumped as {}{}", FormatShaderHash(shader_hash), file_name, (replaced ? "" : " (unported)")).c_str());
+        dumped_shader_records.push_back({.shader_hash = shader_hash, .file_name = std::move(file_name), .replaced = replaced});
+      }
+    }
   }
 
+  // A constant buffer readback finish_present did not collect (the present failed) is collected on the next present
+  // from the same queue; its copies were already submitted with the failed present.
+  FinishConstantBufferReadback(get_data(), queue);
   reshade::api::device* active_snapshot_device = snapshot_device;
   if (active_snapshot_device == nullptr) {
     if (snapshot_queued_device == device) {
-      auto* device_data = get_data();
-      std::unique_lock lock(device_data->mutex);
-      device_data->draw_details_list.clear();
-      device_data->draw_detail_indexes_by_cmd_list.clear();
-      device_data->resource_usage_by_handle.clear();
-      device_data->snapshot_rows.clear();
-      device_data->snapshot_row_layout_key = 0u;
-      ++device_data->snapshot_rows_generation;
-      device_data->snapshot_rows_valid = false;
-      snapshot_submission_counter.store(0u, std::memory_order_relaxed);
-      snapshot_device = device;
+      StartSnapshotFrame(get_data());
       snapshot_queued_device = nullptr;
     }
   } else if (device == active_snapshot_device) {
@@ -9312,6 +15105,125 @@ void OnPresent(
     device_data->snapshot_rows.clear();
     device_data->snapshot_row_layout_key = 0u;
     device_data->snapshot_rows_valid = false;
+    device_data->snapshot_mapped_constant_buffer_bytes.clear();
+
+    // Vulkan constant values (DrawDetails::ConstantBufferValuesSource::GPU_COPY): each bound range a snapshot draw reads
+    // is copied once, after the frame, on the effect runtime's queue's immediate command list (a game can present from
+    // another queue; ReShade has no immediate list on a queue without graphics), which ReShade submits at this present
+    // behind the game's work, waiting on the present's semaphores; the barriers order the copies after every earlier
+    // command on that queue. Ring allocators usually do not reuse a frame's ranges before that frame's fence, so the
+    // copies hold what the draws read; a range the game rewrote on the GPU later in the frame holds its last value. Only
+    // uniform buffers created with copy-source usage (constant_buffer_copy_source_usage) can be copied. The driver calls
+    // run without the device lock; FinishConstantBufferReadback reads the copies back in finish_present and then
+    // completes the snapshot.
+    // Only the overlay stores the runtime, and it is cleared when ReShade resets it (resize, fullscreen switch): until
+    // the overlay is opened again, or while another device's runtime draws it (Display Proxy), the presenting queue
+    // is used.
+    const bool has_own_runtime = (device_data->runtime != nullptr && device_data->runtime->get_device() == device);
+    auto* copy_queue = (has_own_runtime ? device_data->runtime->get_command_queue() : queue);
+    auto* copy_list = (device->get_api() == reshade::api::device_api::vulkan ? copy_queue->get_immediate_command_list()
+                                                                             : nullptr);
+    DeviceData::ConstantBufferReadback readback = {
+        .snapshot_id = device_data->snapshot_id,
+        .copy_queue = copy_queue,
+        .present_queue = queue,
+    };
+    uint64_t readback_size = 0u;
+    if (copy_list != nullptr) {
+      std::unordered_map<uint64_t, std::optional<uint64_t>> copyable_buffer_sizes;
+      for (const auto& draw_details : device_data->draw_details_list) {
+        if (draw_details.constant_buffer_values_source != DrawDetails::ConstantBufferValuesSource::GPU_COPY) continue;
+        for (const auto& [slot_space, captured_bytes] : draw_details.constant_buffer_bytes) {
+          const auto bound_range = draw_details.constants.find(slot_space);
+          if (bound_range == draw_details.constants.end()) continue;
+          const auto& buffer_range = bound_range->second;
+          const auto range_key = std::make_tuple(buffer_range.buffer.handle, buffer_range.offset, buffer_range.size);
+          if (readback.copied_ranges.contains(range_key)) continue;
+          auto [buffer_size, buffer_seen_first] = copyable_buffer_sizes.try_emplace(buffer_range.buffer.handle, std::nullopt);
+          if (buffer_seen_first) {
+            renodx::utils::resource::GetResourceInfo(
+                buffer_range.buffer,
+                [&](const renodx::utils::resource::ResourceInfo& resource_info) {
+                  if (resource_info.destroyed || resource_info.desc.type != reshade::api::resource_type::buffer
+                      || !renodx::utils::bitwise::HasAnyFlag(resource_info.desc.usage, reshade::api::resource_usage::copy_source)) {
+                    return;
+                  }
+                  buffer_size->second = resource_info.desc.buffer.size;
+                });
+          }
+          if (!buffer_size->second.has_value() || buffer_range.offset >= buffer_size->second.value()) continue;
+          const auto byte_count = std::min({
+              buffer_range.size,
+              MAX_CAPTURED_CONSTANT_BUFFER_BYTES,
+              buffer_size->second.value() - buffer_range.offset,
+          });
+          if (readback_size + byte_count > MAX_CONSTANT_BUFFER_COPY_BYTES) continue;
+          readback.copied_ranges.emplace(range_key, std::make_pair(readback_size, byte_count));
+          readback_size += byte_count;
+        }
+      }
+    }
+    // A readback still pending from an earlier snapshot (its present queue never presented again) belongs to draws a
+    // later snapshot cleared: it is dropped, and its buffer released before this snapshot's copies are recorded (the
+    // wait flushes the immediate command list, which must not submit them without the present's semaphores).
+    auto dropped_readback = std::exchange(device_data->constant_buffer_readback, std::nullopt);
+    if (dropped_readback.has_value()) {
+      device_data->completed_snapshot_id = std::max(device_data->completed_snapshot_id, dropped_readback->snapshot_id);
+    }
+    lock.unlock();
+    if (dropped_readback.has_value()) {
+      // Waiting is only safe on the queue this present records on (as FinishConstantBufferReadback does); on another
+      // one the GPU may still write the buffer, so it is left allocated instead.
+      if (dropped_readback->copy_queue == copy_queue) {
+        copy_queue->wait_idle();
+        device->destroy_resource(dropped_readback->readback_buffer);
+      } else {
+        reshade::log::message(
+            reshade::log::level::warning,
+            "devkit: a Vulkan constant buffer readback from another queue was never collected; its buffer is leaked.");
+      }
+    }
+    const bool copies_recorded = readback_size != 0u
+                                 && device->create_resource(
+                                     reshade::api::resource_desc(
+                                         readback_size, reshade::api::memory_heap::gpu_to_cpu, reshade::api::resource_usage::copy_dest),
+                                     nullptr,
+                                     reshade::api::resource_usage::copy_dest,
+                                     &readback.readback_buffer);
+    if (copies_recorded) {
+      // copied_ranges is ordered by buffer handle first, so each source buffer's copies are consecutive.
+      uint64_t barrier_buffer_handle = 0u;
+      const auto restore_source_buffer = [&]() {
+        if (barrier_buffer_handle == 0u) return;
+        copy_list->barrier(
+            {barrier_buffer_handle}, reshade::api::resource_usage::copy_source, reshade::api::resource_usage::general);
+      };
+      for (const auto& [range_key, copy] : readback.copied_ranges) {
+        const auto& [buffer_handle, buffer_offset, bound_size] = range_key;
+        const auto& [readback_offset, byte_count] = copy;
+        if (buffer_handle != barrier_buffer_handle) {
+          restore_source_buffer();
+          barrier_buffer_handle = buffer_handle;
+          // Makes the game's GPU writes (transfers, shader stores) visible to the copy; CPU writes are visible
+          // through the submission.
+          copy_list->barrier(
+              {buffer_handle},
+              reshade::api::resource_usage::copy_dest | reshade::api::resource_usage::unordered_access,
+              reshade::api::resource_usage::copy_source);
+        }
+        copy_list->copy_buffer_region({buffer_handle}, buffer_offset, readback.readback_buffer, readback_offset, byte_count);
+      }
+      restore_source_buffer();
+      copy_list->barrier(
+          readback.readback_buffer, reshade::api::resource_usage::copy_dest, reshade::api::resource_usage::cpu_access);
+    }
+    lock.lock();
+    if (copies_recorded) {
+      device_data->constant_buffer_readback = std::move(readback);
+    } else {
+      // A snapshot another thread started while the lock was released is not this one.
+      device_data->completed_snapshot_id = std::max(device_data->completed_snapshot_id, readback.snapshot_id);
+    }
   }
 }
 
@@ -9322,10 +15234,18 @@ bool initialized = false;
 extern "C" __declspec(dllexport) constexpr const char* NAME = "RenoDX DevKit";
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = "RenoDX DevKit Module";
 
+// ReShade unloads add-ons with FreeLibrary when the last device is destroyed (reshade::unload_addons), with the MCP
+// threads still running. Joining them in DllMain would wait for the loader lock the exiting threads need, so the server
+// stops here, which ReShade calls before FreeLibrary and outside the loader lock.
+extern "C" __declspec(dllexport) void AddonUninit(HMODULE /*addon_module*/, HMODULE /*reshade_module*/) {
+  devkit_mcp_server_session::Stop(devkit_mcp_session);
+}
+
 BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   switch (fdw_reason) {
     case DLL_PROCESS_ATTACH:
       if (!reshade::register_addon(h_module)) return FALSE;
+      renodx::utils::cross_addon::low_priority_handler = true;
 
       // while (IsDebuggerPresent() == 0) Sleep(100);
 
@@ -9348,10 +15268,78 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::swapchain::Use(fdw_reason);
       renodx::utils::device_upgrade::Use(fdw_reason);
       renodx::utils::device_proxy::Use(fdw_reason);
+      // devkit_watch_region's D3D9 readback fence: gpu_fence finds a D3D9Ex device's GPU handles when the device starts.
+      renodx::utils::gpu_fence::Use(fdw_reason);
       renodx::utils::resource::replace::Use(fdw_reason);
       renodx::utils::resource::replace::SetEnabled(true);
       renodx::utils::resource::replace::SetProvider(LoadBootTextureReplacement);
       renodx::utils::resource::Use(fdw_reason);
+      renodx::utils::settings::internal::shared_registry.RegisterModule();
+
+      // Before the upgrade's create_resource: the upgrade then sees the copy_source usage the Devkit adds to Vulkan
+      // images, as the tracked desc that devkit_upgrade_rules builds rules from does.
+      reshade::register_event<reshade::addon_event::create_resource>(OnCreateResource);
+
+      // Without rules the resource upgrade handlers stay unregistered, as before rules existed.
+      {
+        std::error_code marker_error;
+        const auto marker_path = GetUpgradeRulesLaunchMarkerPath();
+        // The marker holds the process id of the launch that wrote it. The same id is this launch's add-on reload
+        // (ReShade unloads add-ons when a game releases its last device), not a failed launch. A reused process id
+        // could hide a failed launch; that is accepted.
+        bool previous_launch_failed = false;
+        if (std::ifstream marker_file(marker_path); marker_file.is_open()) {
+          DWORD marker_process_id = 0u;
+          marker_file >> marker_process_id;
+          previous_launch_failed = marker_process_id != GetCurrentProcessId();
+        }
+        if (launch_upgrade_rules.empty()) {
+          // Rules switched off since that launch: its marker would trip the guard when they are enabled again.
+          if (previous_launch_failed) {
+            std::filesystem::remove(marker_path, marker_error);
+          }
+        } else if (previous_launch_failed) {
+          // The marker stays until present has saved UpgradeRulesEnabled=0, so a launch that never gets that far trips
+          // the guard again.
+          upgrade_rules_launch_state = UpgradeRulesLaunchState::CRASH_GUARD;
+          {
+            const std::unique_lock lock(upgrade_rules_ini.mutex);
+            upgrade_rules_ini.enabled = false;
+          }
+          upgrade_rules_save_requested.store(true);
+          reshade::log::message(
+              reshade::log::level::warning,
+              "devkit: upgrade rules switched off: the previous launch with rules ended before 600 presents "
+              "(crash guard). Re-enable them with devkit_upgrade_rules.");
+        } else {
+          // Registered before the Devkit's init_device below, so the upgrade device data exists when it runs.
+          renodx::utils::resource::upgrade::Use(fdw_reason);
+          if (renodx::utils::resource::upgrade::shared.IsEventHandler()) {
+            upgrade_rules_launch_state = UpgradeRulesLaunchState::APPLIED;
+            std::filesystem::create_directories(marker_path.parent_path(), marker_error);
+            std::ofstream marker_file(marker_path);
+            marker_file << GetCurrentProcessId() << "\n";
+            if (!marker_file) {
+              reshade::log::message(
+                  reshade::log::level::warning,
+                  "devkit: could not write the upgrade rules crash marker; the crash guard is off for this launch.");
+            }
+            reshade::log::message(
+                reshade::log::level::info,
+                std::format(
+                    "devkit: {} upgrade rule(s) will apply as the game creates resources.",
+                    launch_upgrade_rules.size())
+                    .c_str());
+          } else {
+            // Staying registered is harmless: the upgrade callbacks return early in a module that is not the handler.
+            upgrade_rules_launch_state = UpgradeRulesLaunchState::MOD_OWNS_UPGRADES;
+            reshade::log::message(
+                reshade::log::level::warning,
+                "devkit: upgrade rules not applied: a loaded RenoDX mod owns resource upgrades. Disable the mod to test "
+                "rules.");
+          }
+        }
+      }
 
       reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
@@ -9364,8 +15352,15 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipeline);
       reshade::register_event<reshade::addon_event::copy_resource>(OnCopyResource);
       reshade::register_event<reshade::addon_event::copy_texture_region>(OnCopyTextureRegion);
+      reshade::register_event<reshade::addon_event::copy_buffer_to_texture>(OnCopyBufferToTexture);
+      reshade::register_event<reshade::addon_event::resolve_texture_region>(OnResolveTextureRegion);
+      reshade::register_event<reshade::addon_event::update_texture_region>(OnUpdateTextureRegion);
+      reshade::register_event<reshade::addon_event::clear_unordered_access_view_uint>(OnClearUnorderedAccessViewUint);
+      reshade::register_event<reshade::addon_event::clear_unordered_access_view_float>(OnClearUnorderedAccessViewFloat);
+      reshade::register_event<reshade::addon_event::clear_render_target_view>(OnClearRenderTargetView);
       reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
 
+      reshade::register_event<reshade::addon_event::push_constants>(OnPushConstants);
       reshade::register_event<reshade::addon_event::push_descriptors>(OnPushDescriptors);
       reshade::register_event<reshade::addon_event::draw>(OnDraw);
       reshade::register_event<reshade::addon_event::draw_indexed>(OnDrawIndexed);
@@ -9373,6 +15368,14 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::dispatch>(OnDispatch);
       reshade::register_event<reshade::addon_event::present>(OnPresent);
       reshade::register_event<reshade::addon_event::execute_command_list>(OnExecuteCommandList);
+      reshade::register_event<reshade::addon_event::execute_secondary_command_list>(OnExecuteSecondaryCommandList);
+      reshade::register_event<reshade::addon_event::begin_render_pass>(OnBeginRenderPass);
+      reshade::register_event<reshade::addon_event::end_render_pass>(OnEndRenderPass);
+      reshade::register_event<reshade::addon_event::barrier>(OnBarrier);
+      reshade::register_event<reshade::addon_event::reshade_present>(OnReShadePresent);
+      reshade::register_event<reshade::addon_event::finish_present>(OnFinishPresent);
+      reshade::register_event<reshade::addon_event::destroy_command_queue>(OnDestroyCommandQueue);
+      reshade::register_event<reshade::addon_event::destroy_effect_runtime>(OnDestroyEffectRuntime);
       reshade::register_event<reshade::addon_event::create_swapchain>(OnCreateSwapchain);
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
@@ -9381,7 +15384,20 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
       break;
     case DLL_PROCESS_DETACH:
-      devkit_mcp_server_session::Stop(devkit_mcp_session);
+      // On process termination (lpv_reserved set) the other threads are already gone, possibly holding the server's
+      // locks, so nothing is stopped. Otherwise AddonUninit normally stopped the server and this is a no-op: every
+      // ReShade unload path that reaches a started server calls AddonUninit before FreeLibrary.
+      if (lpv_reserved == nullptr) {
+        devkit_mcp_server_session::Stop(devkit_mcp_session);
+      }
+      if (original_wgl_swap_buffers != nullptr) {
+        // Never let an exception leave DllMain.
+        try {
+          renodx::utils::detour::Uninstall(wgl_swap_buffers_detours);
+        } catch (const std::exception&) {
+          reshade::log::message(reshade::log::level::warning, "devkit: wglSwapBuffers detour removal failed");
+        }
+      }
 
       renodx::utils::trace::Use(fdw_reason);
       renodx::utils::constants::Use(fdw_reason);
@@ -9393,9 +15409,17 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::swapchain::Use(fdw_reason);
       renodx::utils::device_upgrade::Use(fdw_reason);
       renodx::utils::device_proxy::Use(fdw_reason);
+      renodx::utils::gpu_fence::Use(fdw_reason);
       renodx::utils::resource::replace::Use(fdw_reason);
       renodx::utils::resource::replace::SetProvider({});
+      // CRASH_GUARD never registered the handlers; MOD_OWNS_UPGRADES did, and may have been APPLIED at load.
+      if (upgrade_rules_launch_state == UpgradeRulesLaunchState::APPLIED
+          || upgrade_rules_launch_state == UpgradeRulesLaunchState::MOD_OWNS_UPGRADES) {
+        // The crash marker stays: a failed launch (device removed, error shown) can still unload add-ons cleanly.
+        renodx::utils::resource::upgrade::Use(fdw_reason);
+      }
       renodx::utils::resource::Use(fdw_reason);
+      renodx::utils::settings::internal::shared_registry.UnregisterModule();
 
       reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
@@ -9403,17 +15427,34 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_command_list>(OnInitCommandList);
       reshade::unregister_event<reshade::addon_event::destroy_command_list>(OnDestroyCommandList);
       reshade::unregister_event<reshade::addon_event::reset_command_list>(OnResetCommandList);
+      reshade::unregister_event<reshade::addon_event::init_pipeline>(OnInitPipelineTrackAddons);
       reshade::unregister_event<reshade::addon_event::init_pipeline>(OnInitPipeline);
       reshade::unregister_event<reshade::addon_event::bind_pipeline>(OnBindPipeline);
       reshade::unregister_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipeline);
       reshade::unregister_event<reshade::addon_event::copy_resource>(OnCopyResource);
       reshade::unregister_event<reshade::addon_event::copy_texture_region>(OnCopyTextureRegion);
+      reshade::unregister_event<reshade::addon_event::copy_buffer_to_texture>(OnCopyBufferToTexture);
+      reshade::unregister_event<reshade::addon_event::resolve_texture_region>(OnResolveTextureRegion);
+      reshade::unregister_event<reshade::addon_event::update_texture_region>(OnUpdateTextureRegion);
+      reshade::unregister_event<reshade::addon_event::clear_unordered_access_view_uint>(OnClearUnorderedAccessViewUint);
+      reshade::unregister_event<reshade::addon_event::clear_unordered_access_view_float>(OnClearUnorderedAccessViewFloat);
+      reshade::unregister_event<reshade::addon_event::clear_render_target_view>(OnClearRenderTargetView);
       reshade::unregister_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
       reshade::unregister_event<reshade::addon_event::create_swapchain>(OnCreateSwapchain);
       reshade::unregister_event<reshade::addon_event::dispatch>(OnDispatch);
       reshade::unregister_event<reshade::addon_event::execute_command_list>(OnExecuteCommandList);
+      reshade::unregister_event<reshade::addon_event::execute_secondary_command_list>(OnExecuteSecondaryCommandList);
+      reshade::unregister_event<reshade::addon_event::begin_render_pass>(OnBeginRenderPass);
+      reshade::unregister_event<reshade::addon_event::end_render_pass>(OnEndRenderPass);
+      reshade::unregister_event<reshade::addon_event::barrier>(OnBarrier);
+      reshade::unregister_event<reshade::addon_event::reshade_present>(OnReShadePresent);
+      reshade::unregister_event<reshade::addon_event::finish_present>(OnFinishPresent);
+      reshade::unregister_event<reshade::addon_event::destroy_command_queue>(OnDestroyCommandQueue);
+      reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(OnDestroyEffectRuntime);
+      reshade::unregister_event<reshade::addon_event::create_resource>(OnCreateResource);
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
+      reshade::unregister_event<reshade::addon_event::push_constants>(OnPushConstants);
       reshade::unregister_event<reshade::addon_event::push_descriptors>(OnPushDescriptors);
       reshade::unregister_event<reshade::addon_event::draw>(OnDraw);
       reshade::unregister_event<reshade::addon_event::draw_indexed>(OnDrawIndexed);
