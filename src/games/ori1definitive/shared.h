@@ -16,6 +16,7 @@ struct ShaderInjectData {
   float tone_map_contrast;
   float tone_map_saturation;
   float tone_map_blowout;
+  float swap_chain_output_preset;
 };
 
 #ifndef __cplusplus
@@ -38,7 +39,15 @@ cbuffer shader_injection : register(b13) {
 #define RENODX_TONE_MAP_SATURATION  shader_injection.tone_map_saturation
 #define RENODX_TONE_MAP_BLOWOUT     shader_injection.tone_map_blowout
 #define RENODX_COLOR_GRADE_STRENGTH shader_injection.color_grade_strength
-#define RENODX_COLOR_GRADE_SCALING  shader_injection.color_grade_scaling
+#define RENODX_COLOR_GRADE_SCALING             shader_injection.color_grade_scaling
+#define RENODX_SWAP_CHAIN_OUTPUT_PRESET        shader_injection.swap_chain_output_preset
+#define RENODX_SWAP_CHAIN_DECODING             renodx::draw::ENCODING_GAMMA_2_2
+#define RENODX_SWAP_CHAIN_DECODING_COLOR_SPACE renodx::color::convert::COLOR_SPACE_BT709
+#define RENODX_SWAP_CHAIN_SCALING_NITS         RENODX_GRAPHICS_WHITE_NITS
+#define RENODX_SWAP_CHAIN_CLAMP_NITS           RENODX_PEAK_WHITE_NITS
+#define RENODX_SWAP_CHAIN_CLAMP_COLOR_SPACE    renodx::color::convert::COLOR_SPACE_BT2020
+#define RENODX_SWAP_CHAIN_ENCODING             renodx::draw::ENCODING_PQ
+#define RENODX_SWAP_CHAIN_ENCODING_COLOR_SPACE renodx::color::convert::COLOR_SPACE_BT2020
 
 #include "../../shaders/renodx.hlsl"
 

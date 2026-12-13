@@ -81,7 +81,7 @@ void main(
   r0.xyzw = t2.Sample(s0_s, r0.xy).xyzw;
   r1.x = saturate(dot(r0.xyzw, cb0[9].xyzw));
   r0.xyzw = r1.xxxx * cb0[10].xyzw + r0.xyzw;
-  r0.xyz = r0.xyz / r0.www;
+  r0.xyz = (r0.w > 0.f) ? (r0.xyz / r0.www) : 0.f;
   r0.xyzw = cb0[22].xyzw * r0.xyzw;
   r0.xyzw = r0.xyzw + r0.xyzw;
   r1.xyzw = t4.Sample(s4_s, v3.zw).xyzw;
@@ -114,6 +114,7 @@ void main(
   r0.x = cb0[30].x * r0.x + 1;
   o0.w = r0.w * r0.x;
 
+  o0.rgb = min(max(o0.rgb, 0.f), 16.f);
   o0.a = saturate(o0.a);
   return;
 }

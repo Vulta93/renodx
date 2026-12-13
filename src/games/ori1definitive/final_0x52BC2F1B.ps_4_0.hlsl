@@ -1,4 +1,3 @@
-#include "./shared.h"
 Texture2D<float4> t0 : register(t0);
 
 SamplerState s0_s : register(s0);
@@ -18,11 +17,10 @@ void main(
   float4 fDest;
 
   r0.xyzw = t0.Sample(s0_s, v1.xy).xyzw;
-  o0.xyz = r0.xyz * cb0[24].xxx + cb0[24].yyy;
-  o0.w = r0.w;
-
-  o0 = renodx::math::SignPow(o0, 2.2f);
-  o0.rgb *= RENODX_GRAPHICS_WHITE_NITS / renodx::color::srgb::REFERENCE_WHITE;
-  o0.rgb = renodx::color::bt709::clamp::BT2020(o0.rgb);
+  float3 sdr_part = min(r0.xyz, 1.f);
+  float3 hdr_excess = max(0.f, r0.xyz - 1.f);
+  float fade_scale = saturate(cb0[24].x) * saturate(1.f + min(0.f, cb0[24].y));
+  o0.xyz = max(0.f, sdr_part * cb0[24].xxx + cb0[24].yyy) + hdr_excess * fade_scale;
+  o0.w = saturate(r0.w);
   return;
 }

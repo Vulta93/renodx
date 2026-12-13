@@ -17,20 +17,6 @@ cbuffer cb0 : register(b0) {
   float4 cb0[21];
 }
 
-/// Correct black levels after applying a black floor offset
-float3 CorrectBlack(float3 color_pre_offset, float3 color_post_offset, float offset) {
-  if (offset <= 0.f) return color_post_offset;  // don't scale if black floor is not raised
-
-  float3 linearized_pre_offset = renodx::math::SignPow(color_pre_offset, 2.2f);
-  float3 linearized_post_offset = renodx::math::SignPow(color_post_offset, 2.2f);
-  float linearized_offset = pow(offset, 2.2f);
-  float3 corrected_color = renodx::lut::CorrectBlack(linearized_pre_offset, linearized_post_offset, linearized_offset, 0.1f);
-
-  float3 gammified_correct_color = renodx::math::SignPow(corrected_color, 1.f / 2.2f);
-
-  return lerp(color_post_offset, gammified_correct_color, RENODX_COLOR_GRADE_SCALING);
-}
-
 void main(
     float4 v0: SV_POSITION0,
     float2 v1: TEXCOORD0,
@@ -68,7 +54,7 @@ void main(
 
   r3.xyzw = t1.Sample(s0_s, r1.zw).xyzw;  // game render
 
-  r0.w = r3.w * 0.5 + 1;
+  r0.w = saturate(r3.w) * 0.5 + 1;
   r1.xy = r0.xz * r0.ww + r1.zw;
   r4.xyzw = t1.Sample(s0_s, r1.xy).xyzw;
   r3.xyzw = r4.xyzw + r3.xyzw;
@@ -91,7 +77,8 @@ void main(
   r0.xyzw = r1.xyzw * r0.yyyy;
   r1.xyz = (cb0[15].xyz * r0.xyz);
 
-  float3 color_hdr, color_sdr;
+  float3 color_hdr = 0.f, color_sdr = 0.f;
+  r1.rgb = max(0.f, r1.rgb);
   if (RENODX_TONE_MAP_TYPE) {
     color_hdr = renodx::math::SignPow(r1.rgb, 2.2f);
     color_sdr = renoDRTSmoothClamp(color_hdr);

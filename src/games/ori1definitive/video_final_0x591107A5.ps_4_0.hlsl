@@ -22,8 +22,9 @@ void main(
   r0.xyzw = t1.Sample(s1_s, w2.xy).xyzw;
   o0.w = v1.w * r0.w;
 
-  o0 = renodx::math::SignPow(o0, 2.2f);
-  o0.rgb *= RENODX_DIFFUSE_WHITE_NITS / renodx::color::srgb::REFERENCE_WHITE;
-  o0.rgb = renodx::color::bt709::clamp::BT2020(o0.rgb);
+  o0.rgb = renodx::math::SignPow(o0.rgb, 2.2f);
+  o0.rgb *= RENODX_DIFFUSE_WHITE_NITS / RENODX_GRAPHICS_WHITE_NITS;
+  o0.rgb = renodx::math::SignPow(o0.rgb, 1.f / 2.2f);
+  o0.a = saturate(o0.a);
   return;
 }

@@ -35,9 +35,14 @@ float3 renoDRTSmoothClamp(float3 untonemapped) {
 float3 ApplyToneMap(float3 color_post_process, float3 color_hdr, float3 color_sdr) {
   if (RENODX_TONE_MAP_TYPE) {
     // upgradetonemap
+    color_post_process = max(0.f, color_post_process);
     color_post_process = renodx::math::SignPow(color_post_process, 2.2f);
     color_post_process = renodx::color::bt709::clamp::BT2020(color_post_process);
-    color_post_process = renodx::tonemap::UpgradeToneMap(color_hdr, color_sdr, color_post_process, RENODX_COLOR_GRADE_STRENGTH);
+    const float y_sdr = renodx::color::y::from::BT709(color_sdr);
+    const float y_graded = renodx::color::y::from::BT709(color_post_process);
+    const float fade_attenuation = (y_sdr > 1e-5f) ? saturate(y_graded / y_sdr) : 0.f;
+    const float3 color_hdr_faded = lerp(color_sdr, color_hdr, fade_attenuation);
+    color_post_process = renodx::tonemap::UpgradeToneMap(color_hdr_faded, color_sdr, color_post_process, RENODX_COLOR_GRADE_STRENGTH);
 
     // user color grading
     color_post_process = renodx::color::grade::UserColorGrading(
@@ -53,7 +58,7 @@ float3 ApplyToneMap(float3 color_post_process, float3 color_hdr, float3 color_sd
     color_post_process = renodx::color::bt2020::from::BT709(color_post_process);
     if (RENODX_TONE_MAP_TYPE == 2.f) {  // exponential rolloff
       const float peak_white = max(1.f, RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS);
-      const float shoulder = peak_white;
+      const float shoulder = peak_white * 0.5f;
       color_post_process = renodx::tonemap::ExponentialRollOff(color_post_process, shoulder, peak_white);
     }
     color_post_process = max(0, color_post_process);  // clamp to BT.2020
@@ -72,4 +77,19 @@ float3 ApplyToneMap(float3 color_post_process, float3 color_hdr, float3 color_sd
 float4 ClampUI(float4 ui_texture) {
   ui_texture = saturate(ui_texture);
   return ui_texture;
+}
+
+/// Correct black levels after applying a black floor offset
+float3 CorrectBlack(float3 color_pre_offset, float3 color_post_offset, float offset) {
+  if (RENODX_TONE_MAP_TYPE == 0.f || RENODX_COLOR_GRADE_SCALING <= 0.f || offset <= 0.f) {
+    return color_post_offset;
+  }
+  const float offset_fade = 1.f - smoothstep(0.10f, 0.25f, offset);
+  if (offset_fade <= 0.f) return color_post_offset;
+  float3 linearized_pre_offset = renodx::math::SignPow(max(0.f, color_pre_offset), 2.2f);
+  float3 linearized_post_offset = renodx::math::SignPow(max(0.f, color_post_offset), 2.2f);
+  float linearized_offset = pow(offset, 2.2f);
+  float3 corrected_color = max(0.f, renodx::lut::CorrectBlack(linearized_pre_offset, linearized_post_offset, linearized_offset, 0.1f));
+  float3 gammified_correct_color = renodx::math::SignPow(corrected_color, 1.f / 2.2f);
+  return lerp(color_post_offset, gammified_correct_color, RENODX_COLOR_GRADE_SCALING * offset_fade);
 }
