@@ -31,19 +31,21 @@ The 8-bit era image is gamma-2 encoded and the display decodes it with its own c
 
 ## Replaced shaders
 
-- **0xD46EFAB6** (tone map): vanilla display light `(1 - e^-x)^1.1` up to a knee at `x = 1.7` (0.801, 0.904 encoded), then
+- **0xD46EFAB6 / 0xBFA02DC8** (tone map, with and without bloom): vanilla display light `(1 - e^-x)^1.1` up to a knee at `x = 1.7` (0.801, 0.904 encoded), then
   linear continuation with the slope at the knee (0.1969). Below the knee it is exactly vanilla. Output stays in the game's
   2.2 encoding so the haze sprites and the AA pass blend as they always did (the particle layer alpha is clamped to 0..1 as
   the 8-bit target did). Vanilla mode keeps the original clip of this
   shader's own output (the finish copy clamps the whole scene at white again, see below). The
   exposure is read in the shader (c66.x), the replaced shader sees the game's own constants.
+- **ps_ccr\_\*** (15 active color correction permutations: `0xBFACD138`, `0x9D5C6916`, `0xF713FE6F`, `0x5BB6B28A`, `0xDCFB62EA`, `0x62A363E7`, `0x012B1DD3`, `0x713D7C35`, `0x0D100739`, `0xD20AD68F`, `0x672F5583`, `0xEE327F99`, `0xAA778D2C`, `0x49AA6605`, `0x7810BBB5`): removes the 8-bit `[0, 1]` clamp in HDR modes (keeping `saturate` in Vanilla) and clamps `avg` to `[0, 1]` before computing shadow/midtone/highlight weights so HDR highlights stay in the highlight zone.
+- **0x6D17924E / 0x396C9CEE / 0x97ECD785** (`fx_damage.fxo`, `fx_damage_neardead.fxo`, `fx_distortion_filter.fxo`): removes the implicit 8-bit `[0, 1]` output clamp in HDR modes (`max(0, x)` instead of `saturate(x)`), while keeping `saturate` in Vanilla mode.
 - **0x19BC57FB** (plain texture copy): replaced only for the back-buffer sized copy into the HUD buffer (decided in
   `on_replace` from the render target size; the luminance downsample chain uses the same shader and keeps the original).
   Applies color grading, the Game / UI brightness split (`RenderIntermediatePass`) and, for the Roll-off and PsychoV tone
   mappers, the Roll-off limiter to the finished scene,
   haze sprites included. The split has to happen here: the haze sprites are drawn after the tone map and ignore Game
   Brightness, so a split inside the tone map left the UI slider moving most of the picture.
-- **0x707C2DA8** (HUD sprite): `saturate` of the output, which the original 8-bit target did implicitly.
+- **0x707C2DA8 / 0x1F45D316** (HUD sprite and HUD font `ps_font_l8.pso`): `saturate` of the output, which the original 8-bit target did implicitly, and triggers the pre-HUD scene capture on whichever draws first after the scene finish copy.
 - **0x785AEA45** (final pass): the original math plus a cap on what the HUD can add: `min(after, max(scene_before_hud, 1))`
   per channel. The HUD pulse effect stacks about twelve additive glow sprites; the original 8-bit buffer capped the sum at
   white, the float16 buffer did not (the pulse reached the Peak Brightness). The scene as it was just before the first HUD
@@ -58,9 +60,20 @@ The 8-bit era image is gamma-2 encoded and the display decodes it with its own c
 
 ## Resource upgrades
 
-Every back-buffer sized `b8g8r8a8_unorm` render target becomes `r16g16b16a16_float` (tone map output, the copies, the AA
+Every full-size `b8g8r8a8_unorm` render target (matching either back-buffer width or height, covering 16:9 as well as
+vanilla pillarboxed/letterboxed non-16:9 targets) becomes `r16g16b16a16_float` (tone map output, the copies, the AA
 pass, the haze sprites and the HUD then keep their range). The half resolution layer and the bloom stay 8-bit. A Devkit
 clone test showed a value of 2.0 reaching the HUD buffer unclamped through all of these passes.
+
+## Controller fix (XInput detection)
+
+`BinaryDomain.exe`'s DirectInput device classifier (`0x6703E0`) only recognizes three hardcoded 2012 Xbox 360 product
+GUIDs (`028E`, `0719`, `02A1`) as XInput. Modern XInput controllers (Xbox One/Series, Steam Input, etc.) plugged in
+before launch or hot-plugged after the start screen fall through as generic DirectInput pads and block the XInput
+fallback (`0x670158`), scrambling triggers/bumpers onto camera look. On the first D3D9 present, the addon validates
+the executable prologues, hooks `0x6703E0` via MinHook to recognize standard Windows XInput HID paths (`IG_`), and
+triggers a one-time controller re-enumeration (`0x672E80`). Non-XInput DirectInput devices still fall through to the
+original classifier.
 
 ## Deviations from repo conventions (decisions)
 
@@ -82,7 +95,7 @@ clone test showed a value of 2.0 reaching the HUD buffer unclamped through all o
   texture. The texture is released on `destroy_swapchain` / `destroy_device` (D3D9 only) before `Reset`.
 - **`CustomShader::on_drawn` is not used.** It cancels the draw and replays it through the ReShade command list, which draws
   nothing for this game's full-screen quads: a black screen, and HUD copies piling up. The copy is done at the first
-  0x707C2DA8 draw after the finish copy instead.
+  0x707C2DA8 or 0x1F45D316 draw after the finish copy instead.
 - Shader constants c150-c157 carry `shader_injection`. D3D9 constants are device-global, so the block must not overlap a
   register the game sets and reads later. Disassembling all 491 pixel shaders dumped with the Devkit shows the game reads
   c0-c13, c32-c41, c46-c49, c54-c55, c57-c66, c68-c71, c76-c108 and c192-c223 (c57, its punch fade parameter, is read by 174
@@ -133,5 +146,5 @@ configurator before launch, so there is no in-game resolution change).
 - A translucent HUD element over a scene pixel that is several times brighter than Peak (muzzle flash, lamp) can lose
   contrast, because the final limit is applied after the HUD blend. Most likely with None; inputs above the 16x clip also
   exceed Peak under Roll-off and PsychoV. Not tested.
-- Device Reset with the pre-HUD texture bound, non-16:9 aspect ratios, fades to white, cutscenes without
-  HUD sprites and a second HUD shader (0x1F45D316 draws before the first 0x707C2DA8) were not exercised.
+- Device Reset with the pre-HUD texture bound, non-16:9 aspect ratios, fades to white, and cutscenes without
+  HUD sprites were not exercised (the second HUD font shader `0x1F45D316` is now hooked alongside `0x707C2DA8` to clamp output and trigger the pre-HUD scene capture).

@@ -7,8 +7,18 @@
 
 #define DEBUG_LEVEL_0
 
-#include <d3d9.h>
+#define DIRECTINPUT_VERSION 0x0800
 
+#include <windows.h>
+
+#include <d3d9.h>
+#include <dinput.h>
+
+#include <cstdint>
+#include <cstring>
+#include <iterator>
+
+#include <MinHook.h>
 #include <deps/imgui/imgui.h>
 #include <include/reshade.hpp>
 
@@ -37,6 +47,64 @@ uint64_t scene_finish_target = 0;                // resource the scene finish co
 bool scene_before_hud_save_pending = false;      // the scene finish copy ran and its result is not saved yet
 bool scene_before_hud_valid_this_frame = false;  // saved during the current frame
 
+// BinaryDomain.exe's DirectInput device classifier (RVA 0x2703E0) only recognizes three hardcoded 2012 Xbox 360
+// product GUIDs as XInput. Modern XInput controllers (Xbox One/Series, Steam Input, etc.) fall through as generic
+// DirectInput pads and block the XInput fallback (0x670158), scrambling triggers/bumpers onto camera look. Hooking
+// the classifier to detect standard Windows XInput HID paths ("IG_") and running one post-attach re-enumeration
+// (RVA 0x272E80) fixes controllers plugged in before launch, at the start screen, or hot-plugged later.
+constexpr uintptr_t CLASSIFY_CONTROLLER_RVA = 0x2703E0;
+constexpr uintptr_t REENUMERATE_CONTROLLERS_RVA = 0x272E80;
+constexpr uintptr_t XINPUT_CONTROLLER_COUNT_RVA = 0x2B79498;
+constexpr uint32_t XINPUT_SLOT_BASE = 0x3E8;
+constexpr uint32_t XINPUT_MAX_SLOTS = 4;
+
+uintptr_t binary_domain_exe_base = 0;
+void* classify_controller_target = nullptr;
+void* original_classify_controller = nullptr;
+bool controller_fix_attempted = false;
+
+uint32_t __cdecl ClassifyControllerHookImpl(IDirectInputDevice8A* device) {
+  if (device != nullptr) {
+    DIPROPGUIDANDPATH prop = {};
+    prop.diph.dwSize = sizeof(DIPROPGUIDANDPATH);
+    prop.diph.dwHeaderSize = sizeof(DIPROPHEADER);
+    prop.diph.dwObj = 0;
+    prop.diph.dwHow = DIPH_DEVICE;
+    if (SUCCEEDED(device->GetProperty(DIPROP_GUIDANDPATH, &prop.diph))) {
+      for (size_t i = 0; i + 2 < std::size(prop.wszPath) && prop.wszPath[i] != L'\0'; ++i) {
+        if ((prop.wszPath[i] == L'I' || prop.wszPath[i] == L'i')
+            && (prop.wszPath[i + 1] == L'G' || prop.wszPath[i + 1] == L'g')
+            && prop.wszPath[i + 2] == L'_') {
+          auto* xinput_count = reinterpret_cast<uint32_t*>(binary_domain_exe_base + XINPUT_CONTROLLER_COUNT_RVA);
+          if (*xinput_count < XINPUT_MAX_SLOTS) {
+            const uint32_t slot = *xinput_count;
+            *xinput_count = slot + 1;
+            return XINPUT_SLOT_BASE + slot;
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  uint32_t result = 0;
+  __asm {
+    mov eax, device
+    call dword ptr [original_classify_controller]
+    mov result, eax
+  }
+  return result;
+}
+
+__declspec(naked) void ClassifyControllerHookThunk() {
+  __asm {
+    push eax
+    call ClassifyControllerHookImpl
+    add esp, 4
+    ret
+  }
+}
+
 void ReleaseSceneBeforeHud() {
   if (scene_before_hud != nullptr) {
     IDirect3DDevice9* native_device = nullptr;
@@ -52,7 +120,7 @@ void ReleaseSceneBeforeHud() {
   scene_finish_target = 0;
 }
 
-// Runs before the first 0x707C2DA8 HUD sprite is drawn, i.e. after the scene finish copy has been executed: keeps a copy
+// Runs before the first 0x707C2DA8 or 0x1F45D316 HUD draw, i.e. after the scene finish copy has been executed: keeps a copy
 // of the HUD buffer (the finished scene). Draws into any other target are not the HUD buffer and are ignored.
 bool SaveSceneBeforeHud(reshade::api::command_list* cmd_list) {
   if (!scene_before_hud_save_pending) return true;
@@ -112,6 +180,25 @@ bool SaveSceneBeforeHud(reshade::api::command_list* cmd_list) {
 
 renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0xD46EFAB6),
+    CustomShaderEntry(0xBFA02DC8),
+    CustomShaderEntry(0xBFACD138),
+    CustomShaderEntry(0x9D5C6916),
+    CustomShaderEntry(0xF713FE6F),
+    CustomShaderEntry(0x5BB6B28A),
+    CustomShaderEntry(0xDCFB62EA),
+    CustomShaderEntry(0x62A363E7),
+    CustomShaderEntry(0x012B1DD3),
+    CustomShaderEntry(0x713D7C35),
+    CustomShaderEntry(0x0D100739),
+    CustomShaderEntry(0xD20AD68F),
+    CustomShaderEntry(0x672F5583),
+    CustomShaderEntry(0xEE327F99),
+    CustomShaderEntry(0xAA778D2C),
+    CustomShaderEntry(0x49AA6605),
+    CustomShaderEntry(0x7810BBB5),
+    CustomShaderEntry(0x6D17924E),
+    CustomShaderEntry(0x396C9CEE),
+    CustomShaderEntry(0x97ECD785),
     CustomShaderEntry(0x36401A42),
     {
         0x707C2DA8,
@@ -122,13 +209,21 @@ renodx::mods::shader::CustomShaders custom_shaders = {
         },
     },
     {
+        0x1F45D316,
+        {
+            .crc32 = 0x1F45D316,
+            .code = __0x1F45D316,
+            .on_draw = &SaveSceneBeforeHud,
+        },
+    },
+    {
         0x19BC57FB,
         {
             .crc32 = 0x19BC57FB,
             .code = __0x19BC57FB,
             // 0x19BC57FB is a plain texture copy that the luminance downsample chain uses as well. The scene finish
-            // replacement only applies to the copy into a back-buffer sized target (the finished scene handed to the
-            // HUD buffer).
+            // replacement only applies to the copy into the full-size HUD buffer (matching either back-buffer
+            // dimension also covers vanilla 16:9 pillarboxed/letterboxed targets at non-16:9 aspect ratios).
             .on_replace = [](reshade::api::command_list* cmd_list) {
               auto* device = cmd_list->get_device();
               const auto& render_targets = renodx::utils::swapchain::GetRenderTargets(cmd_list);
@@ -136,8 +231,10 @@ renodx::mods::shader::CustomShaders custom_shaders = {
               const auto target_resource = device->get_resource_from_view(render_targets[0]);
               const auto target_desc = device->get_resource_desc(target_resource);
               const auto back_buffer_desc = renodx::utils::swapchain::GetBackBufferDesc(cmd_list);
-              if (target_desc.texture.width != back_buffer_desc.texture.width
-                  || target_desc.texture.height != back_buffer_desc.texture.height
+              const bool matches_back_buffer_dimension =
+                  (target_desc.texture.width == back_buffer_desc.texture.width
+                   || target_desc.texture.height == back_buffer_desc.texture.height);
+              if (!matches_back_buffer_dimension
                   || target_desc.texture.format != reshade::api::format::r16g16b16a16_float) {
                 return false;
               }
@@ -184,6 +281,45 @@ void OnPresent(
   reinterpret_cast<IDirect3DDevice9*>(device->get_native())->SetTexture(SCENE_BEFORE_HUD_SAMPLER, nullptr);
   scene_before_hud_save_pending = false;
   scene_before_hud_valid_this_frame = false;
+
+  if (!controller_fix_attempted) {
+    controller_fix_attempted = true;
+    const auto exe_base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    if (exe_base != 0) {
+      const auto* dos_header = reinterpret_cast<const IMAGE_DOS_HEADER*>(exe_base);
+      if (dos_header->e_magic == IMAGE_DOS_SIGNATURE) {
+        const auto* nt_headers = reinterpret_cast<const IMAGE_NT_HEADERS*>(exe_base + dos_header->e_lfanew);
+        constexpr uint8_t CLASSIFY_PROLOGUE[] = {0x81, 0xEC, 0x44, 0x02, 0x00, 0x00, 0x8B, 0x08};
+        constexpr uint8_t REENUM_PROLOGUE[] = {0x51, 0x53, 0x55, 0x33, 0xDB, 0x56, 0x57};
+        constexpr size_t REQUIRED_IMAGE_SIZE = XINPUT_CONTROLLER_COUNT_RVA + sizeof(uint32_t);
+        if (nt_headers->Signature == IMAGE_NT_SIGNATURE
+            && nt_headers->OptionalHeader.SizeOfImage >= REQUIRED_IMAGE_SIZE) {
+          auto* classify_addr = reinterpret_cast<void*>(exe_base + CLASSIFY_CONTROLLER_RVA);
+          auto* reenum_addr = reinterpret_cast<void*>(exe_base + REENUMERATE_CONTROLLERS_RVA);
+          if (std::memcmp(classify_addr, CLASSIFY_PROLOGUE, sizeof(CLASSIFY_PROLOGUE)) == 0
+              && std::memcmp(reenum_addr, REENUM_PROLOGUE, sizeof(REENUM_PROLOGUE)) == 0) {
+            const MH_STATUS init_status = MH_Initialize();
+            if (init_status == MH_OK || init_status == MH_ERROR_ALREADY_INITIALIZED) {
+              binary_domain_exe_base = exe_base;
+              if (MH_CreateHook(
+                      classify_addr,
+                      reinterpret_cast<void*>(&ClassifyControllerHookThunk),
+                      &original_classify_controller)
+                  == MH_OK) {
+                if (MH_EnableHook(classify_addr) == MH_OK) {
+                  classify_controller_target = classify_addr;
+                  reinterpret_cast<void(__cdecl*)()>(reenum_addr)();
+                } else {
+                  MH_RemoveHook(classify_addr);
+                  original_classify_controller = nullptr;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool) {
@@ -544,11 +680,23 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           settings.push_back(setting);
         }
 
-        // Every back-buffer sized 8-bit render target: the scene composite (0xD46EFAB6) writes one, the copies, the AA
-        // pass, the haze sprites and the HUD then keep its range (checked with a Devkit resource clone).
+        // Every full-size 8-bit render target (matching either back-buffer dimension covers 16:9 as well as vanilla
+        // pillarboxed/letterboxed non-16:9 targets without upgrading half-res/bloom/luminance targets).
         renodx::mods::swapchain::resource_upgrade_infos.push_back({
             .old_format = reshade::api::format::b8g8r8a8_unorm,
             .new_format = reshade::api::format::r16g16b16a16_float,
+            .dimensions = {
+                .width = renodx::utils::resource::ResourceUpgradeInfo::BACK_BUFFER,
+                .height = renodx::utils::resource::ResourceUpgradeInfo::ANY,
+            },
+        });
+        renodx::mods::swapchain::resource_upgrade_infos.push_back({
+            .old_format = reshade::api::format::b8g8r8a8_unorm,
+            .new_format = reshade::api::format::r16g16b16a16_float,
+            .dimensions = {
+                .width = renodx::utils::resource::ResourceUpgradeInfo::ANY,
+                .height = renodx::utils::resource::ResourceUpgradeInfo::BACK_BUFFER,
+            },
         });
 
         initialized = true;
@@ -556,6 +704,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
       break;
     case DLL_PROCESS_DETACH:
+      if (lpv_reserved == nullptr && classify_controller_target != nullptr) {
+        MH_DisableHook(classify_controller_target);
+        MH_RemoveHook(classify_controller_target);
+        classify_controller_target = nullptr;
+        original_classify_controller = nullptr;
+      }
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
       reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
