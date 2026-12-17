@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <iterator>
 
 #include <MinHook.h>
@@ -28,6 +29,7 @@
 #include "../../mods/swapchain.hpp"
 #include "../../utils/settings.hpp"
 #include "../../utils/swapchain.hpp"
+#include "../../utils/windowing.hpp"
 #include "./shared.h"
 
 namespace {
@@ -62,6 +64,7 @@ uintptr_t binary_domain_exe_base = 0;
 void* classify_controller_target = nullptr;
 void* original_classify_controller = nullptr;
 bool controller_fix_attempted = false;
+bool borderless_applied = false;
 
 uint32_t __cdecl ClassifyControllerHookImpl(IDirectInputDevice8A* device) {
   if (device != nullptr) {
@@ -282,6 +285,13 @@ void OnPresent(
   scene_before_hud_save_pending = false;
   scene_before_hud_valid_this_frame = false;
 
+  if (!borderless_applied && renodx::mods::swapchain::force_borderless) {
+    const auto back_buffer_desc = renodx::utils::swapchain::GetBackBufferDesc(device);
+    if (renodx::utils::windowing::ApplyFakeFullscreen(swapchain, back_buffer_desc)) {
+      borderless_applied = true;
+    }
+  }
+
   if (!controller_fix_attempted) {
     controller_fix_attempted = true;
     const auto exe_base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
@@ -324,6 +334,7 @@ void OnPresent(
 
 void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool) {
   if (swapchain->get_device()->get_api() != reshade::api::device_api::d3d9) return;
+  borderless_applied = false;
   ReleaseSceneBeforeHud();
 }
 
@@ -569,6 +580,22 @@ extern "C" __declspec(dllexport) constexpr const char* NAME = "RenoDX";
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = "RenoDX Binary Domain";
 
 BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
+  static bool is_game_process = false;
+  if (fdw_reason == DLL_PROCESS_ATTACH) {
+    wchar_t exe_path[MAX_PATH] = {};
+    const DWORD len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+      const wchar_t* exe_name = exe_path;
+      for (const wchar_t* cursor = exe_path; *cursor != L'\0'; ++cursor) {
+        if (*cursor == L'\\' || *cursor == L'/') {
+          exe_name = cursor + 1;
+        }
+      }
+      is_game_process = (_wcsicmp(exe_name, L"BinaryDomain.exe") == 0);
+    }
+  }
+  if (!is_game_process) return TRUE;
+
   switch (fdw_reason) {
     case DLL_PROCESS_ATTACH:
       if (!reshade::register_addon(h_module)) return FALSE;
